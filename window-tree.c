@@ -55,13 +55,6 @@ static void		 window_tree_key(struct window_mode_entry *,
 		"#{?session_attached, (attached),}" \
 	"}"
 
-#define WINDOW_TREE_DEFAULT_KEY_FORMAT \
-	"#{?#{e|<:#{line},10}," \
-		"#{line}" \
-	",#{e|<:#{line},36},"	\
-	        "M-#{a:#{e|+:97,#{e|-:#{line},10}}}" \
-	"}"
-
 static const struct menu_item window_tree_menu_items[] = {
 	{ "Select", '\r', NULL },
 	{ "Expand", KEYC_RIGHT, NULL },
@@ -1128,9 +1121,8 @@ window_tree_init(struct window_mode_entry *wme,
 		data->format = xstrdup(WINDOW_TREE_DEFAULT_FORMAT);
 	else
 		data->format = xstrdup(args_get(args, 'F'));
-	if (args == NULL || !args_has(args, 'K'))
-		data->key_format = xstrdup(WINDOW_TREE_DEFAULT_KEY_FORMAT);
-	else
+	/* Without -K, mode-tree assigns the default line keys. */
+	if (args != NULL && args_has(args, 'K'))
 		data->key_format = xstrdup(args_get(args, 'K'));
 	if (args == NULL || args_count(args) == 0)
 		data->command = xstrdup(WINDOW_TREE_DEFAULT_COMMAND);
@@ -1143,8 +1135,9 @@ window_tree_init(struct window_mode_entry *wme,
 
 	data->data = mode_tree_start(wp, args, window_tree_build,
 	    window_tree_draw, window_tree_search, window_tree_menu, NULL,
-	    window_tree_get_key, window_tree_swap, window_tree_sort,
-	    window_tree_help, data, window_tree_menu_items, &s);
+	    data->key_format == NULL ? NULL : window_tree_get_key,
+	    window_tree_swap, window_tree_sort, window_tree_help, data,
+	    window_tree_menu_items, &s);
 	mode_tree_zoom(data->data, args);
 	mode_tree_view_name(data->data, "preview");
 

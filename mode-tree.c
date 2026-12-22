@@ -39,20 +39,6 @@ enum mode_tree_preview {
 #define MODE_TREE_PREFIX_STYLE \
 	"#[fg=themelightgrey]#[bg=default]#[noacs]"
 
-#define MODE_TREE_PREFIX_FORMAT \
-	MODE_TREE_PREFIX_STYLE \
-	"#{p/#{mode_tree_key_width}:" \
-	"#{?#{!=:#{mode_tree_key},},(#{mode_tree_key}),}}" \
-	"#{R:#{?mode_tree_parent_last,    ," \
-	"#[acs]x" MODE_TREE_PREFIX_STYLE "   }," \
-	"#{mode_tree_repeat}}" \
-	"#{?mode_tree_branch," \
-	"#[acs]#{?mode_tree_last,mq,tq}+" MODE_TREE_PREFIX_STYLE " ,}" \
-	"#{?mode_tree_has_children," \
-	"#{?mode_tree_expanded,#[fg=themered]-" MODE_TREE_PREFIX_STYLE " ," \
-	"#[fg=themegreen]+" MODE_TREE_PREFIX_STYLE " }," \
-	"#{?mode_tree_flat,,  }}"
-
 struct mode_tree_item;
 struct mode_tree_prompt;
 TAILQ_HEAD(mode_tree_list, mode_tree_item);
@@ -294,6 +280,32 @@ mode_tree_check_selected(struct mode_tree_data *mtd)
 		mtd->offset = mtd->current;
 	else if (mtd->current > mtd->offset + mtd->height - 1)
 		mtd->offset = mtd->current - mtd->height + 1;
+}
+
+static void
+mode_tree_show_session(struct mode_tree_data *mtd)
+{
+	struct window_mode_entry	*wme = TAILQ_FIRST(&mtd->wp->modes);
+	u_int				 current = mtd->current, end;
+
+	if (wme == NULL || wme->mode != &window_tree_mode ||
+	    mtd->height == 0 || mtd->line_size == 0 ||
+	    mtd->line_list[current].depth != 0)
+		return;
+
+	/* Find the end of the session, including any expanded windows. */
+	for (end = current + 1; end < mtd->line_size; end++) {
+		if (mtd->line_list[end].depth == 0)
+			break;
+	}
+	if (end - mtd->offset <= mtd->height)
+		return;
+
+	/* Keep one row of context if it fits with the whole session. */
+	mtd->offset = current;
+	if (current != 0 && end - current < mtd->height)
+		mtd->offset--;
+	mode_tree_check_selected(mtd);
 }
 
 static void
@@ -818,6 +830,52 @@ mode_tree_remove(struct mode_tree_data *mtd, struct mode_tree_item *mti)
 	mode_tree_free_item(mti);
 }
 
+/* Assemble the fixed prefix without expanding a format for each row. */
+static char *
+mode_tree_prefix(struct mode_tree_data *mtd, struct mode_tree_line *line,
+    u_int key_width)
+{
+	static const char	 guide[] = "#[acs]x" MODE_TREE_PREFIX_STYLE "   ";
+	struct mode_tree_item	*mti = line->item;
+	const char		*branch = "", *indent = guide, *symbol;
+	u_int			 i, repeat = (line->depth ? line->depth - 1 : 0);
+	char			 guides[repeat * (sizeof guide - 1) + 1];
+	char			*key, *padded, *prefix, *cp = guides;
+	size_t			 indentlen;
+
+	if (mti->keystr != NULL && *mti->keystr != '\0') {
+		xasprintf(&key, "(%s)", mti->keystr);
+		padded = utf8_padcstr(key, key_width);
+		free(key);
+	} else
+		padded = utf8_padcstr("", key_width);
+
+	if (line->depth != 0) {
+		if (mti->parent != NULL && mtd->line_list[mti->parent->line].last)
+			indent = "    ";
+		branch = line->last ? "#[acs]mq+" MODE_TREE_PREFIX_STYLE " " :
+		    "#[acs]tq+" MODE_TREE_PREFIX_STYLE " ";
+	}
+	indentlen = strlen(indent);
+	for (i = 0; i < repeat; i++) {
+		memcpy(cp, indent, indentlen);
+		cp += indentlen;
+	}
+	*cp = '\0';
+
+	if (TAILQ_EMPTY(&mti->children))
+		symbol = line->flat ? "" : "  ";
+	else if (mti->expanded)
+		symbol = "#[fg=themered]-" MODE_TREE_PREFIX_STYLE " ";
+	else
+		symbol = "#[fg=themegreen]+" MODE_TREE_PREFIX_STYLE " ";
+
+	xasprintf(&prefix, MODE_TREE_PREFIX_STYLE "%s%s%s%s", padded, guides,
+	    branch, symbol);
+	free(padded);
+	return (prefix);
+}
+
 void
 mode_tree_draw(struct mode_tree_data *mtd)
 {
@@ -827,7 +885,6 @@ mode_tree_draw(struct mode_tree_data *mtd)
 	struct mode_tree_item	*mti;
 	struct options		*oo = wp->window->options;
 	struct screen_write_ctx	 ctx;
-	struct format_tree	*ft;
 	struct grid_cell	 gc0, gc, box_gc;
 	u_int			 w, h, i, sy, box_x, box_y;
 	u_int			 width, text_width, prefix_width, left;
@@ -856,7 +913,6 @@ mode_tree_draw(struct mode_tree_data *mtd)
 
 	screen_write_start(&ctx, s);
 	screen_write_clearscreen(&ctx, 8);
-	ft = format_create_defaults(NULL, NULL, NULL, NULL, wp);
 
 	keylen = 0;
 	for (i = 0; i < mtd->line_size; i++) {
@@ -887,34 +943,7 @@ mode_tree_draw(struct mode_tree_data *mtd)
 
 		screen_write_cursormove(&ctx, 0, i - mtd->offset, 0);
 
-		if (mti->key != KEYC_NONE)
-			format_add(ft, "mode_tree_key", "%s", mti->keystr);
-		else
-			format_add(ft, "mode_tree_key", "%s", "");
-		format_add(ft, "mode_tree_key_width", "%d", keylen);
-		format_add(ft, "mode_tree_selected", "%d", i == mtd->current);
-		if (line->depth == 0) {
-			format_add(ft, "mode_tree_repeat", "%u", 0);
-			format_add(ft, "mode_tree_branch", "0");
-			format_add(ft, "mode_tree_parent_last", "0");
-		} else {
-			format_add(ft, "mode_tree_repeat", "%u",
-			    line->depth - 1);
-			format_add(ft, "mode_tree_branch", "1");
-			if (mti->parent != NULL &&
-			    mtd->line_list[mti->parent->line].last)
-				format_add(ft, "mode_tree_parent_last", "1");
-			else
-				format_add(ft, "mode_tree_parent_last", "0");
-		}
-		if (TAILQ_EMPTY(&mti->children))
-			format_add(ft, "mode_tree_has_children", "0");
-		else
-			format_add(ft, "mode_tree_has_children", "1");
-		format_add(ft, "mode_tree_last", "%d", line->last);
-		format_add(ft, "mode_tree_expanded", "%d", mti->expanded);
-		format_add(ft, "mode_tree_flat", "%d", line->flat);
-		prefix = format_expand(ft, MODE_TREE_PREFIX_FORMAT);
+		prefix = mode_tree_prefix(mtd, line, keylen);
 		prefix_width = format_width(prefix);
 		if (prefix_width > w)
 			prefix_width = w;
@@ -978,7 +1007,6 @@ mode_tree_draw(struct mode_tree_data *mtd)
 			gc0.fg = dfg0;
 		}
 	}
-	format_free(ft);
 
 	if (mtd->preview == MODE_TREE_PREVIEW_OFF)
 		goto done;
@@ -1764,9 +1792,9 @@ mode_tree_key(struct mode_tree_data *mtd, struct client *c, key_code *key,
 	case '+':
 		if (line->flat || current->expanded)
 			mode_tree_down(mtd, 0);
-		else if (!line->flat) {
-			current->expanded = 1;
-			mode_tree_build(mtd);
+		else {
+			mode_tree_expand_current(mtd);
+			mode_tree_show_session(mtd);
 		}
 		break;
 	case '-'|KEYC_META:
