@@ -280,11 +280,14 @@ options_get_only(struct options *oo, const char *name)
 	struct options_entry	o = { .name = name }, *found;
 
 	found = RB_FIND(options_tree, &oo->tree, &o);
-	if (found == NULL) {
-		o.name = options_map_name(name);
-		return (RB_FIND(options_tree, &oo->tree, &o));
-	}
-	return (found);
+	if (found != NULL)
+		return (found);
+	/* Unmapped names point to the original string. Do not repeat the
+	 * same tree search on every option miss during format expansion. */
+	o.name = options_map_name(name);
+	if (o.name == name)
+		return (NULL);
+	return (RB_FIND(options_tree, &oo->tree, &o));
 }
 
 struct options_entry *
@@ -841,6 +844,11 @@ options_parse_get(struct options *oo, const char *s, char **key, int only)
 	struct options_entry	*o;
 	char			*name;
 
+	/* Plain names do not need an allocated copy to split off a key. */
+	if (*s != '\0' && strchr(s, '[') == NULL) {
+		*key = NULL;
+		return (only ? options_get_only(oo, s) : options_get(oo, s));
+	}
 	name = options_parse(s, key);
 	if (name == NULL)
 		return (NULL);
