@@ -194,6 +194,18 @@ dist_tmux_SOURCES = \
 	prompt.c \
 	regsub.c \
 	resize.c \
+	restart-apply.c \
+	restart-exec.c \
+	restart-exec.h \
+	cmd-restart-server.c \
+	server-restart.c \
+	server-restart-private.h \
+	restart-codec-private.h \
+	restart-codec.c \
+	restart-codec.h \
+	restart-screen.c \
+	restart-state-private.h \
+	restart-state.c \
 	screen-redraw.c \
 	screen-write.c \
 	screen.c \

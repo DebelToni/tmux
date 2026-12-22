@@ -68,6 +68,7 @@ struct options;
 struct options_array_item;
 struct options_entry;
 struct prompt;
+struct restart_activation;
 struct window_pane_prompt;
 struct redraw_scene;
 struct redraw_span;
@@ -1066,6 +1067,47 @@ enum progress_bar_state {
 struct progress_bar {
 	enum progress_bar_state state;
 	int			progress;
+};
+
+/* Input parser cell. */
+struct input_cell {
+	struct grid_cell	 cell;
+	int			 set;
+	int			 g0set;	/* 1 if ACS */
+	int			 g1set;	/* 1 if ACS */
+};
+
+/* Input parser string terminator. */
+enum input_end_type {
+	INPUT_END_ST,
+	INPUT_END_BEL
+};
+
+/* Saved parser state. The ground timer is derived from the state, not saved. */
+struct input_parser_state {
+	const char		*state;
+
+	struct input_cell	 cell;
+	struct input_cell	 old_cell;
+	u_int			 old_cx;
+	u_int			 old_cy;
+	int			 old_mode;
+
+	u_char			 interm_buf[4];
+	size_t			 interm_len;
+
+	u_char			 param_buf[64];
+	size_t			 param_len;
+
+	u_char			*input_buf;
+	size_t			 input_len;
+	enum input_end_type	 input_end;
+
+	struct utf8_data	 utf8data;
+	int			 utf8started;
+	struct utf8_data	 last;
+
+	int			 flags;
 };
 
 /* Virtual screen. */
@@ -2605,6 +2647,7 @@ extern struct options	*global_w_options;
 extern struct environ	*global_environ;
 extern struct timeval	 start_time;
 extern const char	*socket_path;
+extern const char	*tmux_path;
 extern const char	*shell_command;
 extern int		 ptm_fd;
 extern const char	*shell_command;
@@ -2636,6 +2679,8 @@ void	proc_toggle_log(struct tmuxproc *);
 pid_t	proc_fork_and_daemon(int *);
 uid_t	proc_get_peer_uid(struct tmuxpeer *);
 gid_t	proc_get_peer_gid(struct tmuxpeer *);
+int	proc_peer_read_enabled(const struct tmuxpeer *);
+void	proc_set_peer_read(struct tmuxpeer *, int);
 
 /* cfg.c */
 extern int cfg_finished;
@@ -2656,6 +2701,7 @@ void	cfg_show_causes(struct session *);
 /* paste.c */
 const char	*paste_buffer_name(struct paste_buffer *);
 u_int		 paste_buffer_order(struct paste_buffer *);
+int		 paste_buffer_automatic(struct paste_buffer *);
 time_t		 paste_buffer_created(struct paste_buffer *);
 const char	*paste_buffer_data(struct paste_buffer *, size_t *);
 struct paste_buffer *paste_walk(struct paste_buffer *);
@@ -2666,6 +2712,8 @@ void		 paste_free(struct paste_buffer *);
 void		 paste_add(const char *, char *, size_t);
 int		 paste_rename(const char *, const char *, char **);
 int		 paste_set(char *, size_t, const char *, char **);
+int		 paste_restart_set(char *, size_t, const char *, u_int, int,
+		     time_t, char **);
 void		 paste_replace(struct paste_buffer *, char *, size_t);
 char		*paste_make_sample(struct paste_buffer *);
 
@@ -2857,7 +2905,9 @@ int		 options_array_assign(struct options_entry *, const char *,
 struct options_array_item *options_array_first(struct options_entry *);
 struct options_array_item *options_array_next(struct options_array_item *);
 const char	*options_array_item_key(struct options_array_item *);
+int		 options_array_key_cmp(const char *, const char *);
 union options_value *options_array_item_value(struct options_array_item *);
+union options_value *options_entry_value(struct options_entry *);
 int		 options_is_array(struct options_entry *);
 int		 options_is_string(struct options_entry *);
 char		*options_to_string(struct options_entry *, const char *, int);
@@ -3336,6 +3386,25 @@ void	 server_update_socket(void);
 void	 server_add_accept(int);
 void printflike(1, 2) server_add_message(const char *, ...);
 int	 server_create_socket(uint64_t, char **);
+void	 server_remove_accept(void);
+
+/* restart-exec.c */
+int	 restart_exec_activated(void);
+int	 restart_exec_checking(void);
+int	 restart_exec_check(void);
+int	 restart_exec_create_socket(uint64_t, struct restart_activation **,
+	     char **);
+void	 restart_exec_activation_free(struct restart_activation *);
+int	 restart_exec_finish(void);
+
+/* server-restart.c */
+int	 server_restart_restore(struct restart_activation *, uint64_t,
+	     char **);
+int	 server_restart_start(char **);
+void	 server_restart_resume(void);
+int	 server_restart_is_quiesced(void);
+int	 server_restart_is_committed(void);
+int	 server_restart_exit_status(void);
 
 /* server-client.c */
 u_int	 server_client_how_many(void);
@@ -3363,6 +3432,7 @@ void	 server_client_suspend(struct client *);
 void	 server_client_detach(struct client *, enum msgtype);
 void	 server_client_exec(struct client *, const char *);
 void	 server_client_loop(void);
+void	 server_client_exit_loop(void);
 const char *server_client_get_cwd(struct client *, struct session *);
 void	 server_client_set_flags(struct client *, const char *);
 const char *server_client_get_flags(struct client *);
@@ -3467,6 +3537,16 @@ void	 input_parse_screen(struct input_ctx *, struct screen *,
 void	 input_reply_clipboard(struct bufferevent *, const char *, size_t,
 	     const char *, char);
 void	 input_set_buffer_size(size_t);
+size_t	 input_get_buffer_size(void);
+void	 input_save_parser(const struct input_ctx *,
+	     struct input_parser_state *);
+void	 input_free_parser_state(struct input_parser_state *);
+int	 input_restore(const struct input_parser_state *,
+	     struct input_ctx **, char **);
+int	 input_restart_arm_ground_timer(struct input_ctx *, char **);
+void	 input_restart_bind(struct input_ctx *, struct window_pane *,
+	     struct bufferevent *, struct colour_palette *);
+void	 input_restart_discard(struct input_ctx *);
 void	 input_request_reply(struct client *, enum input_request_type, void *);
 void	 input_cancel_requests(struct client *);
 
@@ -3516,6 +3596,9 @@ int	 grid_cells_equal(const struct grid_cell *, const struct grid_cell *);
 int	 grid_cells_look_equal(const struct grid_cell *,
 	     const struct grid_cell *);
 struct grid *grid_create(u_int, u_int, u_int);
+struct grid *grid_restart_create(u_int, u_int, u_int, u_int);
+void	 grid_restart_set_cell(struct grid *, u_int, u_int,
+	     const struct grid_cell *);
 void	 grid_destroy(struct grid *);
 void	 grid_free_lines(struct grid *, u_int, u_int);
 int	 grid_compare(struct grid *, struct grid *);
@@ -3698,6 +3781,9 @@ int	 screen_set_title(struct screen *, const char *, int);
 int	 screen_set_path(struct screen *, const char *, int);
 void	 screen_push_title(struct screen *);
 void	 screen_pop_title(struct screen *);
+void	 screen_add_title(struct screen *, const char *);
+const char *screen_title_at(const struct screen *, u_int);
+void	 screen_restart_resize(struct screen *, u_int, u_int, int);
 void	 screen_set_progress_bar(struct screen *, enum progress_bar_state, int);
 void	 screen_resize(struct screen *, u_int, u_int, int);
 void	 screen_resize_cursor(struct screen *, u_int, u_int, int, int, int);
@@ -3741,8 +3827,30 @@ struct window	*window_find_by_id_str(const char *);
 struct window	*window_find_by_id(u_int);
 void		 window_update_activity(struct window *);
 struct window	*window_create(u_int, u_int, u_int, u_int);
+void		 window_get_counters(u_int *, u_int *, u_int *);
+void		 window_set_counters(u_int, u_int, u_int);
+int		 window_restart_create(struct windows *, uint32_t,
+		     const char *, u_int, u_int, u_int, u_int,
+		     struct options *, struct window **, char **);
+int		 window_pane_restart_create(struct window_pane_tree *,
+		     struct window *, uint32_t, uint32_t, u_int, u_int,
+		     struct options *, struct window_pane **, char **);
+int		 window_pane_restart_set_event(struct window_pane *, int,
+		     char **);
+int		 window_pane_restart_stage_resize(struct window_pane *,
+		     u_int, u_int, char **);
+int		 window_pane_restart_enable_event(struct window_pane *,
+		     char **);
+void		 window_pane_restart_release(struct window_pane_tree *,
+		     struct window_pane *);
+void		 window_pane_restart_remove(struct window_pane_tree *,
+		     struct window_pane *);
+void		 window_restart_destroy(struct windows *,
+		     struct window_pane_tree *, struct window *);
 void		 window_pane_set_event(struct window_pane *);
 void		 window_pane_wait_finish(struct window_pane *);
+void		 window_pane_wait_cancel(struct window_pane *);
+void		 window_pane_close_pipe(struct window_pane *);
 struct window_pane *window_get_active_at(struct window *, u_int, u_int);
 struct window_pane *window_find_string(struct window *, const char *);
 int		 window_has_floating_panes(struct window *);
@@ -3896,6 +4004,10 @@ int		 layout_add_horizontal_border(struct layout_cell *,
 		     struct layout_cell *, int);
 void		 layout_fix_offsets(struct window *);
 void		 layout_fix_panes(struct window *, struct window_pane *);
+void		 layout_restart_free_cell(struct layout_cell *);
+void		 layout_restart_fix_panes(struct window *);
+void		 layout_restart_remove_pane(struct window *,
+		     struct window_pane *);
 void		 layout_resize_adjust(struct window *, struct layout_cell *,
 		     enum layout_type, int);
 void		 layout_resize_set_size(struct window *, struct layout_cell *,
@@ -4129,6 +4241,19 @@ struct session_group *session_group_new(const char *);
 void		 session_group_add(struct session_group *, struct session *);
 void		 session_group_synchronize_to(struct session *);
 void		 session_group_synchronize_from(struct session *);
+int		 session_restart_create(struct sessions *, uint32_t,
+		     const char *, const char *, struct environ *,
+		     struct options *, const struct termios *,
+		     struct session **, char **);
+int		 session_group_restart_create(struct session_groups *,
+		     const char *, struct session_group **, char **);
+void		 session_group_restart_add(struct session_group *,
+		     struct session *);
+int		 winlink_restart_create(struct session *, struct window *,
+		     int, int, struct winlink **, char **);
+struct window	*session_restart_unlink(struct session *, struct winlink *);
+void		 session_restart_destroy(struct sessions *,
+		     struct session_groups *, struct session *);
 u_int		 session_group_count(struct session_group *);
 u_int		 session_group_attached_count(struct session_group *);
 void		 session_renumber_windows(struct session *);
@@ -4140,6 +4265,10 @@ enum utf8_state	 utf8_towc (const struct utf8_data *, wchar_t *);
 enum utf8_state	 utf8_fromwc(wchar_t wc, struct utf8_data *);
 int		 utf8_has_whitespace(const struct utf8_data *);
 void		 utf8_update_width_cache(void);
+struct utf8_restart_cache;
+struct utf8_restart_cache *utf8_restart_prepare_width_cache(struct options *);
+void	 utf8_restart_commit_width_cache(struct utf8_restart_cache *);
+void	 utf8_restart_discard_width_cache(struct utf8_restart_cache *);
 utf8_char	 utf8_build_one(u_char);
 enum utf8_state	 utf8_from_data(const struct utf8_data *, utf8_char *);
 void		 utf8_to_data(utf8_char, struct utf8_data *);
@@ -4243,6 +4372,8 @@ void		 style_set(struct style *, const struct grid_cell *);
 void		 style_copy(struct style *, struct style *);
 void		 style_set_scrollbar_style_from_option(struct style *,
 		     struct options *);
+int		 style_restart_scrollbar(struct style *, struct options *,
+		     struct window_pane *, char **);
 void		 style_ranges_init(struct style_ranges *);
 void		 style_ranges_free(struct style_ranges *);
 struct style_range *style_ranges_get_range(struct style_ranges *, u_int);
@@ -4255,6 +4386,7 @@ struct spawn_editor_state *spawn_editor(struct client *, const char *, size_t,
 		     spawn_finish_edit_cb, void *);
 void		 spawn_cancel_editor(struct spawn_editor_state *);
 pid_t		 spawn_get_editor_pid(struct spawn_editor_state *);
+void		 spawn_editor_discard(struct window_pane *);
 void		 spawn_editor_finish(struct window_pane *);
 
 /* regsub.c */
@@ -4264,6 +4396,10 @@ char		*regsub(const char *, const char *, const char *, int);
 /* image.c */
 int		 image_free_all(struct screen *);
 struct image	*image_store(struct screen *, struct sixel_image *);
+u_int		 image_limit(void);
+int		 image_restart_room(size_t);
+void		 image_restart_discard(struct images *);
+void		 image_restart_commit(struct screen *, struct images *, int);
 int		 image_check_line(struct screen *, u_int, u_int);
 int		 image_check_area(struct screen *, u_int, u_int, u_int, u_int);
 int		 image_scroll_up(struct screen *, u_int);
@@ -4274,6 +4410,11 @@ struct sixel_image *sixel_parse(const char *, size_t, u_int, u_int, u_int);
 void		 sixel_free(struct sixel_image *);
 void		 sixel_log(struct sixel_image *);
 void		 sixel_size_in_cells(struct sixel_image *, u_int *, u_int *);
+void		 sixel_size_in_pixels(struct sixel_image *, u_int *, u_int *);
+void		 sixel_cell_size(struct sixel_image *, u_int *, u_int *);
+struct sixel_image *sixel_restart_parse(const void *, size_t, u_int, u_int,
+		     u_int, u_int);
+char		*sixel_restart_print(struct sixel_image *, size_t *);
 struct sixel_image *sixel_scale(struct sixel_image *, u_int, u_int, u_int,
 		     u_int, u_int, u_int, int);
 char		*sixel_print(struct sixel_image *, struct sixel_image *,
@@ -4298,6 +4439,20 @@ u_int	 		 hyperlinks_put(struct hyperlinks *, const char *,
 			     const char *);
 int			 hyperlinks_get(struct hyperlinks *, u_int,
 			     const char **, const char **, const char **);
+struct hyperlinks_uri	*hyperlinks_first(struct hyperlinks *);
+struct hyperlinks_uri	*hyperlinks_next(struct hyperlinks_uri *);
+u_int			 hyperlinks_entry(struct hyperlinks_uri *,
+			     const char **, const char **, const char **);
+u_int			 hyperlinks_next_inner(struct hyperlinks *);
+u_int			 hyperlinks_limit(void);
+struct hyperlinks	*hyperlinks_restart_init(u_int);
+int			 hyperlinks_restart_add(struct hyperlinks *, u_int,
+			     const char *, const char *, const char *);
+int			 hyperlinks_restart_preflight(size_t, char **);
+void			 hyperlinks_restart_commit(struct hyperlinks *);
+void			 hyperlinks_restart_discard(struct hyperlinks *);
+void			 hyperlinks_restart_set_next_external_id(long long);
+long long		 hyperlinks_get_next_external_id(void);
 struct hyperlinks	*hyperlinks_init(void);
 struct hyperlinks	*hyperlinks_copy(struct hyperlinks *);
 void			 hyperlinks_reset(struct hyperlinks *);
