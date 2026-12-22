@@ -131,6 +131,18 @@ printf '%s\n' "$captured" | grep -Fq 'show-buffer' ||
 printf '%s\n' "$captured" | grep -Fq 'show-environment' ||
 	fail "ambiguous completion list was incomplete"
 $OUTER send-keys Escape || exit 1
+# Let the terminal resolve Escape before the next Meta key. Otherwise the
+# prompt may receive the 'r' from M-r as part of the previous completion.
+. ./regress-common.inc
+prompt_closed()
+{
+	captured=$(capture) || return 1
+	case "$captured" in
+	*'(word)'*) return 1 ;;
+	esac
+	return 0
+}
+wait_until prompt_closed || fail "completion prompt did not close"
 
 # Add entries to both history rings through real prompts.
 bind_prompt 'history-command'
