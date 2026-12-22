@@ -1222,7 +1222,7 @@ char *
 grid_string_cells(struct grid *gd, u_int px, u_int py, u_int nx,
     struct grid_cell **lastgc, int flags, struct screen *s)
 {
-	struct grid_cell	 gc;
+	struct grid_cell	 gc, *last = NULL;
 	static struct grid_cell	 lastgc1;
 	const char		*data;
 	char			*buf, code[8192];
@@ -1235,6 +1235,8 @@ grid_string_cells(struct grid *gd, u_int px, u_int py, u_int nx,
 		memcpy(&lastgc1, &grid_default_cell, sizeof lastgc1);
 		*lastgc = &lastgc1;
 	}
+	if (lastgc != NULL && (flags & GRID_STRING_WITH_SEQUENCES))
+		last = *lastgc;
 
 	len = 128;
 	buf = xmalloc(len);
@@ -1256,13 +1258,20 @@ grid_string_cells(struct grid *gd, u_int px, u_int py, u_int nx,
 		if (gc.flags & GRID_FLAG_PADDING)
 			continue;
 
-		if (lastgc != NULL && (flags & GRID_STRING_WITH_SEQUENCES)) {
-			grid_string_cells_code(*lastgc, &gc, code, sizeof code,
-			    flags, s, &has_link);
-			codelen = strlen(code);
-			memcpy(*lastgc, &gc, sizeof **lastgc);
-		} else
-			codelen = 0;
+		codelen = 0;
+		if (last != NULL) {
+			/* Nothing to emit within a run of the same style. */
+			if (gc.attr == last->attr && gc.fg == last->fg &&
+			    gc.bg == last->bg && gc.us == last->us &&
+			    gc.link == last->link)
+				code[0] = '\0';
+			else {
+				grid_string_cells_code(last, &gc, code, sizeof code,
+				    flags, s, &has_link);
+				codelen = strlen(code);
+			}
+			memcpy(last, &gc, sizeof *last);
+		}
 
 		if (gc.flags & GRID_FLAG_TAB) {
 			data = "\t";
@@ -1287,10 +1296,14 @@ grid_string_cells(struct grid *gd, u_int px, u_int py, u_int nx,
 			memcpy(buf + off, code, codelen);
 			off += codelen;
 		}
-		memcpy(buf + off, data, size);
+		if (size == 1)
+			buf[off] = *data;
+		else
+			memcpy(buf + off, data, size);
 		off += size;
 	}
 
+	/* Append the link terminator to the last cell's code. */
 	if (has_link) {
 		grid_string_cells_add_hyperlink(code, sizeof code, "", "",
 		    flags);
