@@ -418,6 +418,12 @@ job_kill_all(void)
 	}
 }
 
+int
+job_list_empty(void)
+{
+	return (LIST_EMPTY(&all_jobs));
+}
+
 /* Are any jobs still running? */
 int
 job_still_running(void)

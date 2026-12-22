@@ -72,7 +72,7 @@ restart_budget_charge(struct restart_budget *budget, size_t size, char **cause)
 	size_t	total;
 
 	if (restart_size_add(budget->allocation, size, &total) != 0 ||
-	    total > RESTART_MAX_SIZE) {
+	    total > RESTART_MAX_ALLOCATION) {
 		restart_set_cause(cause, "restart allocation limit exceeded");
 		return (-1);
 	}
@@ -84,11 +84,16 @@ restart_budget_charge(struct restart_budget *budget, size_t size, char **cause)
 void *
 restart_alloc(struct restart_budget *budget, size_t size, char **cause)
 {
+	void *ptr;
+
 	if (size == 0)
 		size = 1;
 	if (restart_budget_charge(budget, size, cause) != 0)
 		return (NULL);
-	return (xmalloc(size));
+	ptr = malloc(size);
+	if (ptr == NULL)
+		restart_set_cause(cause, "out of memory");
+	return (ptr);
 }
 
 /* Allocate an array against the budget. */
@@ -97,14 +102,20 @@ restart_calloc(struct restart_budget *budget, size_t nmemb, size_t size,
     char **cause)
 {
 	size_t	total;
+	void	*ptr;
 
+	if (nmemb == 0 || size == 0)
+		nmemb = size = 1;
 	if (restart_size_mul(nmemb, size, &total) != 0) {
 		restart_set_cause(cause, "restart allocation overflow");
 		return (NULL);
 	}
 	if (restart_budget_charge(budget, total, cause) != 0)
 		return (NULL);
-	return (xcalloc(nmemb == 0 ? 1 : nmemb, size == 0 ? 1 : size));
+	ptr = calloc(nmemb, size);
+	if (ptr == NULL)
+		restart_set_cause(cause, "out of memory");
+	return (ptr);
 }
 
 /* Grow an array against the budget, charging only the delta. */
@@ -113,7 +124,10 @@ restart_grow(struct restart_budget *budget, void *ptr, size_t oldnmemb,
     size_t nmemb, size_t size, char **cause)
 {
 	size_t	old, new;
+	void	*res;
 
+	if (nmemb == 0)
+		nmemb = 1;
 	if (restart_size_mul(oldnmemb, size, &old) != 0 ||
 	    restart_size_mul(nmemb, size, &new) != 0) {
 		restart_set_cause(cause, "restart allocation overflow");
@@ -121,18 +135,22 @@ restart_grow(struct restart_budget *budget, void *ptr, size_t oldnmemb,
 	}
 	if (new > old && restart_budget_charge(budget, new - old, cause) != 0)
 		return (NULL);
-	return (xreallocarray(ptr, nmemb == 0 ? 1 : nmemb, size));
+	res = reallocarray(ptr, nmemb, size);
+	if (res == NULL)
+		restart_set_cause(cause, "out of memory");
+	return (res);
 }
 
 /* Get the features this build can encode. */
 static uint64_t
 restart_codec_features(void)
 {
+	uint64_t features = RESTART_FEATURE_PACKED_GRID;
+
 #ifdef ENABLE_SIXEL
-	return (RESTART_FEATURE_SIXEL);
-#else
-	return (0);
+	features |= RESTART_FEATURE_SIXEL;
 #endif
+	return (features);
 }
 
 /* Get the largest state this build will decode. */
@@ -195,6 +213,51 @@ restart_write_failed(char **cause)
 	return (-1);
 }
 
+/*
+ * The compatibility ibuf grows by exactly as many bytes as requested.
+ * Reserve geometrically, then put the write position back without dropping
+ * the allocation. Otherwise even a small row write can copy a GiB buffer.
+ */
+static int
+restart_writer_reserve(struct restart_writer *rw, size_t size, char **cause)
+{
+	size_t used = ibuf_size(rw->buf), needed, capacity;
+
+	if (restart_size_add(used, size, &needed) != 0 ||
+	    needed > RESTART_MAX_SIZE)
+		return (restart_write_failed(cause));
+	if (needed <= rw->capacity)
+		return (0);
+	capacity = rw->capacity;
+	if (capacity / 2 > RESTART_MAX_SIZE - capacity)
+		capacity = RESTART_MAX_SIZE;
+	else
+		capacity += capacity / 2;
+	if (capacity < 4096)
+		capacity = 4096;
+	if (capacity < needed)
+		capacity = needed;
+	if (ibuf_reserve(rw->buf, capacity - used) == NULL) {
+		restart_set_cause(cause, "could not grow restart output");
+		return (-1);
+	}
+	if (ibuf_truncate(rw->buf, used) != 0)
+		return (restart_write_failed(cause));
+	rw->capacity = capacity;
+	return (0);
+}
+
+/* Append a piece of a packed record. */
+int
+restart_write_raw(struct restart_writer *rw, const void *data, size_t size,
+    char **cause)
+{
+	if (restart_writer_reserve(rw, size, cause) != 0 ||
+	    ibuf_add(rw->buf, data, size) != 0)
+		return (restart_write_failed(cause));
+	return (0);
+}
+
 /* Start the outer envelope. */
 int
 restart_write_envelope_begin(struct restart_writer *rw, uint16_t kind,
@@ -208,7 +271,8 @@ restart_write_envelope_begin(struct restart_writer *rw, uint16_t kind,
 	    &header_size) != 0)
 		return (restart_write_failed(cause));
 	offset = ibuf_size(rw->buf);
-	if (ibuf_add(rw->buf, RESTART_MAGIC, RESTART_MAGIC_SIZE) != 0 ||
+	if (restart_writer_reserve(rw, header_size, cause) != 0 ||
+	    ibuf_add(rw->buf, RESTART_MAGIC, RESTART_MAGIC_SIZE) != 0 ||
 	    ibuf_add_n16(rw->buf, RESTART_MAJOR) != 0 ||
 	    ibuf_add_n16(rw->buf, RESTART_MINOR) != 0 ||
 	    ibuf_add_n16(rw->buf, kind) != 0 ||
@@ -263,8 +327,12 @@ restart_write_record(struct restart_writer *rw,
     struct restart_write_scope *scope, uint16_t type, uint16_t flags,
     const void *data, size_t size, char **cause)
 {
+	size_t total;
+
 	if (size > UINT32_MAX || scope->count == UINT32_MAX ||
+	    restart_size_add(8, size, &total) != 0 ||
 	    restart_writer_charge_record(rw, cause) != 0 ||
+	    restart_writer_reserve(rw, total, cause) != 0 ||
 	    ibuf_add_n16(rw->buf, type) != 0 ||
 	    ibuf_add_n16(rw->buf, flags) != 0 ||
 	    ibuf_add_n32(rw->buf, size) != 0 ||
@@ -284,6 +352,7 @@ restart_write_record_begin(struct restart_writer *rw,
 
 	if (parent->count == UINT32_MAX ||
 	    restart_writer_charge_record(rw, cause) != 0 ||
+	    restart_writer_reserve(rw, 8, cause) != 0 ||
 	    ibuf_add_n16(rw->buf, type) != 0 ||
 	    ibuf_add_n16(rw->buf, flags) != 0 ||
 	    ibuf_add_n32(rw->buf, 0) != 0)
@@ -321,6 +390,7 @@ restart_write_container_begin(struct restart_writer *rw,
 
 	if (parent->count == UINT32_MAX ||
 	    restart_writer_charge_record(rw, cause) != 0 ||
+	    restart_writer_reserve(rw, 12, cause) != 0 ||
 	    ibuf_add_n16(rw->buf, type) != 0 ||
 	    ibuf_add_n16(rw->buf, flags) != 0 ||
 	    ibuf_add_n32(rw->buf, 0) != 0 ||

@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include "tmux.h"
+#include "restart-keys.h"
 
 #define DEFAULT_SESSION_MENU \
 	" #{S/t:#{?#{&&:#{<:#{loop_index},6},#{!:#{session_active}}},'Switch To #[underscore]#{session_name}' '' {switch-client -t=#{session_id}#} ,}}" \
@@ -217,7 +218,89 @@ key_bindings_first(struct key_table *table)
 struct key_binding *
 key_bindings_next(__unused struct key_table *table, struct key_binding *bd)
 {
-	return (RB_NEXT(key_bindings, &table->key_bindings, bd));
+	return (key_bindings_restart_next(bd));
+}
+
+/* The snapshot stores both the live bindings and the table's reset baseline. */
+struct key_binding *
+key_bindings_restart_first(struct key_table *table, int defaults)
+{
+	if (defaults)
+		return (RB_MIN(key_bindings, &table->default_key_bindings));
+	return (key_bindings_first(table));
+}
+
+struct key_binding *
+key_bindings_restart_next(struct key_binding *bd)
+{
+	return (RB_NEXT(key_bindings, NULL, bd));
+}
+
+int
+key_bindings_restart_insert_table(struct key_tables *tables,
+    struct key_table *table)
+{
+	return (RB_INSERT(key_tables, tables, table) == NULL ? 0 : -1);
+}
+
+int
+key_bindings_restart_insert(struct key_table *table, struct key_binding *bd,
+    int defaults)
+{
+	struct key_bindings *bindings;
+
+	bindings = defaults ? &table->default_key_bindings : &table->key_bindings;
+	if (!defaults)
+		bd->tablename = table->name;
+	return (RB_INSERT(key_bindings, bindings, bd) == NULL ? 0 : -1);
+}
+
+static void
+key_bindings_clear(struct key_tables *tables)
+{
+	struct key_table *table, *next;
+
+	RB_FOREACH_SAFE(table, key_tables, tables, next) {
+		RB_REMOVE(key_tables, tables, table);
+		key_bindings_unref_table(table);
+	}
+}
+
+void
+key_bindings_restart_free(struct key_tables *tables)
+{
+	if (tables != NULL) {
+		key_bindings_clear(tables);
+		free(tables);
+	}
+}
+
+void
+key_bindings_restart_publish(struct key_tables *tables)
+{
+	struct key_table	*table, *new_table;
+	struct key_binding	*bd, *new_bd;
+	int			 defaults;
+
+	/* Restore publishes before client admission. */
+	key_bindings_clear(&key_tables);
+	RB_FOREACH(table, key_tables, tables) {
+		new_table = key_bindings_get_table(table->name, 1);
+		for (defaults = 0; defaults <= 1; defaults++) {
+			bd = key_bindings_restart_first(table, defaults);
+			for (; bd != NULL; bd = key_bindings_restart_next(bd)) {
+				new_bd = xcalloc(1, sizeof *new_bd);
+				new_bd->key = bd->key;
+				new_bd->flags = bd->flags;
+				if (bd->note != NULL)
+					new_bd->note = xstrdup(bd->note);
+				new_bd->cmdlist = bd->cmdlist;
+				new_bd->cmdlist->references++;
+				key_bindings_restart_insert(new_table, new_bd,
+				    defaults);
+			}
+		}
+	}
 }
 
 void

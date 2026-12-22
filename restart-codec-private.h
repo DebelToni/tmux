@@ -29,13 +29,18 @@
 #define RESTART_HEADER_SIZE 48
 #define RESTART_RECORD_REQUIRED 0x0001
 
-#define RESTART_MAX_SIZE ((size_t)1024 * 1024 * 1024)
+/* Nested record lengths are u32; keep pointer differences representable. */
+#define RESTART_MAX_SIZE (SIZE_MAX > UINT32_MAX ? (size_t)UINT32_MAX : \
+    (size_t)INT32_MAX)
+#define RESTART_MAX_ALLOCATION (SIZE_MAX > UINT32_MAX ? \
+    (size_t)(16ULL * 1024 * 1024 * 1024) : RESTART_MAX_SIZE)
 #define RESTART_MAX_FIELD ((size_t)1024 * 1024)
 #define RESTART_MAX_PRODUCER 256U
 #define RESTART_MAX_RECORDS 1000000U
 #define RESTART_MAX_TITLES 10U
 #define RESTART_MAX_DIMENSION 10000U
 #define RESTART_FEATURE_SIXEL 0x1ULL
+#define RESTART_FEATURE_PACKED_GRID 0x2ULL
 
 enum restart_terminal_record {
 	RESTART_TERMINAL_PALETTE = 1,
@@ -62,6 +67,7 @@ struct restart_write_scope {
 
 struct restart_writer {
 	struct ibuf		*buf;
+	size_t			 capacity;
 	struct restart_budget	 budget;
 	uint64_t		 features;
 	struct restart_write_scope top;
@@ -106,25 +112,10 @@ struct restart_cell {
 	uint32_t link;
 };
 
-struct restart_line {
-	uint16_t	 flags;
-	uint32_t	 time;
-	uint16_t	 prompt_col;
-	uint16_t	 command_col;
-	uint16_t	 output_start_col;
-	uint16_t	 output_end_col;
-	uint8_t		 exit_status;
-	uint16_t	 cellused;
-	uint16_t	 cellsize;
-	struct restart_cell *cells;
-};
-
 struct restart_grid {
-	uint32_t sx, sy, hsize, hlimit, hscrolled;
-	uint32_t flags;
-	uint32_t scroll_added, scroll_collected, scroll_generation;
-	size_t line_count;
-	struct restart_line *lines;
+	uint32_t sx, sy;
+	size_t allocation;
+	struct restart_bytes packed;
 };
 
 struct restart_link {
@@ -198,6 +189,7 @@ struct restart_parser {
 	struct restart_bytes intermediate;
 	struct restart_bytes parameter;
 	struct restart_bytes input;
+	struct restart_bytes pending;
 	uint8_t input_end;
 	struct restart_utf8 utf8;
 	uint8_t utf8_started;
@@ -246,6 +238,7 @@ int restart_write_record_begin(struct restart_writer *,
     struct restart_write_scope *, char **);
 int restart_write_record_end(struct restart_writer *,
     struct restart_write_scope *, char **);
+int restart_write_raw(struct restart_writer *, const void *, size_t, char **);
 int restart_write_container_begin(struct restart_writer *,
     struct restart_write_scope *, uint16_t, uint16_t,
     struct restart_write_scope *, char **);
@@ -308,12 +301,12 @@ int restart_terminal_prepare(const struct restart_terminal *,
 int restart_terminal_preflight_batch(struct restart_terminal_prepared **,
     size_t, char **);
 void restart_terminal_preflight_rearm(void);
-int restart_terminal_resize_prepared(struct restart_terminal_prepared *,
-    u_int, u_int, char **);
 void restart_terminal_commit(struct restart_terminal_prepared *,
     struct window_pane *);
 void restart_terminal_discard(struct restart_terminal_prepared *);
 
+int restart_grid_build(const struct restart_grid *, struct grid **,
+    struct restart_budget *, char **);
 int restart_cell_capture(const struct grid_cell *, struct restart_cell *,
     char **);
 int restart_cell_build(const struct restart_cell *, struct grid_cell *,

@@ -107,6 +107,19 @@ server_acl_update(void)
 	}
 }
 
+/* Never silently change server access across an image replacement. */
+int
+server_acl_default(void)
+{
+	struct server_acl_entry *entry;
+
+	RB_FOREACH(entry, server_acl_entries, &server_acl_entries) {
+		if (entry->flags != 0 || (entry->id != 0 && entry->id != getuid()))
+			return (0);
+	}
+	return (server_acl_find(0, 0) && server_acl_find(getuid(), 0));
+}
+
 /* Initialize ACL tree. */
 void
 server_acl_init(void)

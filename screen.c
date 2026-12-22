@@ -219,28 +219,6 @@ screen_free(struct screen *s)
 #endif
 }
 
-/*
- * Resize a screen that is not yet attached to anything. The images are
- * detached first because screen_resize_cursor reaches image_free_all, which
- * removes from the process global list an image that was never added to it.
- */
-void
-screen_restart_resize(struct screen *s, u_int sx, u_int sy, int reflow)
-{
-#ifdef ENABLE_SIXEL
-	struct images	 detached;
-
-	TAILQ_INIT(&detached);
-	TAILQ_CONCAT(&detached, &s->images, entry);
-#endif
-
-	screen_resize_cursor(s, sx, sy, reflow, 0, 1);
-
-#ifdef ENABLE_SIXEL
-	image_restart_discard(&detached);
-#endif
-}
-
 /* Reset tabs to default, eight spaces apart. */
 void
 screen_reset_tabs(struct screen *s)

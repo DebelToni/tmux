@@ -191,65 +191,6 @@ restart_runtime_string(const char *value, char **out,
 	return (0);
 }
 
-/* Build a grid from a decoded one. */
-static int
-restart_grid_build(const struct restart_grid *in, struct grid **out,
-    char **cause)
-{
-	struct grid		*gd;
-	struct grid_line	*gl;
-	struct grid_cell	 gc;
-	const struct restart_line *line;
-	u_int			 x, y;
-
-	*out = NULL;
-	gd = grid_restart_create(in->sx, in->sy, in->hlimit, in->hsize);
-	gd->hscrolled = in->hscrolled;
-	gd->scroll_added = in->scroll_added;
-	gd->scroll_collected = in->scroll_collected;
-	gd->scroll_generation = in->scroll_generation;
-	if (in->flags & GRID_HISTORY)
-		gd->flags |= GRID_HISTORY;
-	else
-		gd->flags &= ~GRID_HISTORY;
-
-	for (y = 0; y < in->line_count; y++) {
-		line = &in->lines[y];
-		for (x = 0; x < line->cellsize; x++) {
-			if (restart_cell_build(&line->cells[x], &gc,
-			    cause) != 0) {
-				grid_destroy(gd);
-				return (-1);
-			}
-			grid_restart_set_cell(gd, x, y, &gc);
-		}
-		gl = grid_get_line(gd, y);
-		gl->cellused = line->cellused;
-		gl->time = line->time;
-		gl->osc133_data.prompt_col = line->prompt_col;
-		gl->osc133_data.cmd_col = line->command_col;
-		gl->osc133_data.out_start_col = line->output_start_col;
-		gl->osc133_data.out_end_col = line->output_end_col;
-		gl->osc133_data.exit_status = line->exit_status;
-		gl->flags = 0;
-		if (line->flags & 0x01)
-			gl->flags |= GRID_LINE_WRAPPED;
-		if (line->flags & 0x02)
-			gl->flags |= GRID_LINE_START_PROMPT;
-		if (line->flags & 0x04)
-			gl->flags |= GRID_LINE_SECOND_PROMPT;
-		if (line->flags & 0x08)
-			gl->flags |= GRID_LINE_START_COMMAND;
-		if (line->flags & 0x10)
-			gl->flags |= GRID_LINE_START_OUTPUT;
-		if (line->flags & 0x20)
-			gl->flags |= GRID_LINE_END_OUTPUT;
-	}
-
-	*out = gd;
-	return (0);
-}
-
 static int
 restart_screen_build(const struct restart_screen *in, struct screen *screen,
     struct hyperlinks **links, struct restart_budget *budget, char **cause)
@@ -265,9 +206,9 @@ restart_screen_build(const struct restart_screen *in, struct screen *screen,
 	TAILQ_INIT(&screen->saved_images);
 #endif
 	*links = NULL;
-	if (restart_grid_build(&in->grid, &grid, cause) != 0 ||
-	    (in->have_saved_grid &&
-	    restart_grid_build(&in->saved_grid, &saved_grid, cause) != 0) ||
+	if (restart_grid_build(&in->grid, &grid, budget, cause) != 0 ||
+	    (in->have_saved_grid && restart_grid_build(&in->saved_grid, &saved_grid,
+	    budget, cause) != 0) ||
 	    restart_cell_build(&in->saved.cell, &saved_cell, cause) != 0)
 		goto fail;
 
@@ -408,6 +349,12 @@ restart_terminal_prepare(const struct restart_terminal *terminal,
 	}
 	if (restart_terminal_target_valid(wp, cause) != 0)
 		return (-1);
+	if (terminal->screen.grid.sx != wp->sx ||
+	    terminal->screen.grid.sy != wp->sy) {
+		restart_set_cause(cause,
+		    "restart terminal size does not match its pane");
+		return (-1);
+	}
 #ifdef ENABLE_SIXEL
 	if (!TAILQ_EMPTY(&wp->base.images) ||
 	    !TAILQ_EMPTY(&wp->base.saved_images)) {
@@ -450,6 +397,14 @@ restart_terminal_prepare(const struct restart_terminal *terminal,
 	}
 	if (restart_parser_build(&terminal->parser, &ips, cause) != 0 ||
 	    input_restore(&ips, &prepared->parser, cause) != 0) {
+		restart_terminal_discard(prepared);
+		return (-1);
+	}
+	/* capture-pane -P reports the original bytes, not the parsed fields. */
+	if (terminal->parser.pending.size != 0 &&
+	    evbuffer_add(input_pending(prepared->parser),
+	    terminal->parser.pending.data, terminal->parser.pending.size) != 0) {
+		restart_set_cause(cause, "cannot restore pending sequence");
 		restart_terminal_discard(prepared);
 		return (-1);
 	}
@@ -648,27 +603,6 @@ restart_terminal_commit(struct restart_terminal_prepared *prepared,
 	wp->base_offset = 0;
 	wp->pipe_offset.used = 0;
 	free(prepared);
-}
-
-/*
- * Resize a prepared terminal's detached screen to the pane's final geometry.
- *
- * Only the prepared copy is touched; the pane's own screens are not reached
- * from here, and nothing process-global is either, which is what makes this
- * safe before the commit boundary. The target size is the pane's own
- * geometry rather than anything read from the stream, so this allocates
- * against no budget.
- */
-int
-restart_terminal_resize_prepared(struct restart_terminal_prepared *prepared,
-    u_int sx, u_int sy, char **cause)
-{
-	if (prepared == NULL) {
-		restart_set_cause(cause, "invalid prepared terminal resize");
-		return (-1);
-	}
-	screen_restart_resize(&prepared->screen, sx, sy, 1);
-	return (0);
 }
 
 void

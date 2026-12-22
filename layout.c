@@ -415,18 +415,51 @@ layout_add_horizontal_border(struct layout_cell *root, struct layout_cell *lc,
 	return (0);
 }
 
+/* Derive usable pane geometry from the layout without resizing its PTY. */
+static struct layout_geometry
+layout_pane_geometry(struct window_pane *wp, int reserve)
+{
+	struct window		*w = wp->window;
+	struct layout_cell	*lc = wp->layout_cell;
+	struct layout_geometry	 g = lc->g;
+	int			 status, width, pad;
+
+	status = window_pane_get_pane_status(wp);
+	if (!window_pane_is_floating(wp) &&
+	    layout_add_horizontal_border(w->layout_root, lc, status)) {
+		if (status == PANE_STATUS_TOP)
+			g.yoff++;
+		if (g.sy > 1)
+			g.sy--;
+	}
+	if (reserve) {
+		width = wp->scrollbar_style.width;
+		pad = wp->scrollbar_style.pad;
+		if (width < 1)
+			width = 1;
+		if (pad < 0)
+			pad = 0;
+		if ((int)g.sx - width - pad < PANE_MINIMUM)
+			g.sx = PANE_MINIMUM;
+		else
+			g.sx -= width + pad;
+		if (w->sb_pos == PANE_SCROLLBARS_LEFT)
+			g.xoff += (int)lc->g.sx - (int)g.sx;
+	}
+	return (g);
+}
+
 /* Update pane offsets and sizes based on their cells. */
 void
 layout_fix_panes(struct window *w, struct window_pane *skip)
 {
 	struct window_pane	*wp;
-	struct layout_cell	*lc, *root = w->layout_root;
-	int			 status, sb_w, sb_pad;
-	int			 old_xoff, old_yoff, changed = 0;
-	u_int			 sx, sy, old_sx, old_sy;
+	struct layout_geometry	 g;
+	int			 reserve, old_xoff, old_yoff, changed = 0;
+	u_int			 old_sx, old_sy;
 
 	TAILQ_FOREACH(wp, &w->panes, entry) {
-		if ((lc = wp->layout_cell) == NULL || wp == skip)
+		if (wp->layout_cell == NULL || wp == skip)
 			continue;
 
 		old_xoff = wp->xoff;
@@ -434,45 +467,13 @@ layout_fix_panes(struct window *w, struct window_pane *skip)
 		old_sx = wp->sx;
 		old_sy = wp->sy;
 
-		wp->xoff = lc->g.xoff;
-		wp->yoff = lc->g.yoff;
-		sx = lc->g.sx;
-		sy = lc->g.sy;
-
-		status = window_pane_get_pane_status(wp);
-		if (!window_pane_is_floating(wp) &&
-		    layout_add_horizontal_border(root, lc, status)) {
-			if (status == PANE_STATUS_TOP)
-				wp->yoff++;
-			if (sy > 1)
-				sy--;
-		}
-
-		if (window_pane_scrollbar_reserve(wp)) {
-			sb_w = wp->scrollbar_style.width;
-			sb_pad = wp->scrollbar_style.pad;
-			if (sb_w < 1)
-				sb_w = 1;
-			if (sb_pad < 0)
-				sb_pad = 0;
-			if (w->sb_pos == PANE_SCROLLBARS_LEFT) {
-				if ((int)sx - sb_w - sb_pad < PANE_MINIMUM) {
-					wp->xoff = wp->xoff +
-					    (int)sx - PANE_MINIMUM;
-					sx = PANE_MINIMUM;
-				} else {
-					sx = sx - sb_w - sb_pad;
-					wp->xoff = wp->xoff + sb_w + sb_pad;
-				}
-			} else /* sb_pos == PANE_SCROLLBARS_RIGHT */
-				if ((int)sx - sb_w - sb_pad < PANE_MINIMUM)
-					sx = PANE_MINIMUM;
-				else
-					sx = sx - sb_w - sb_pad;
+		reserve = window_pane_scrollbar_reserve(wp);
+		g = layout_pane_geometry(wp, reserve);
+		wp->xoff = g.xoff;
+		wp->yoff = g.yoff;
+		if (reserve)
 			wp->flags |= PANE_REDRAWSCROLLBAR;
-		}
-
-		window_pane_resize(wp, sx, sy);
+		window_pane_resize(wp, g.sx, g.sy);
 
 		if (wp->xoff != old_xoff ||
 		    wp->yoff != old_yoff ||
@@ -2059,11 +2060,7 @@ layout_insert_tile(struct window *w, struct layout_cell *lc)
 	return (0);
 }
 
-/*
- * Releases a candidate layout tree through the graph allocator, so a rolled
- * back apply discharges the ledger. The ordinary layout_free_cell is correct
- * after publication, where the discharge has already cleared these entries.
- */
+/* Free a detached layout tree and clear its pane back-pointers. */
 void
 layout_restart_free_cell(struct layout_cell *lc)
 {
@@ -2096,147 +2093,27 @@ layout_restart_free_cell(struct layout_cell *lc)
 	free(lc);
 }
 
-/*
- * Candidate forms of the layout close path.
- *
- * These differ from the live ones in two ways: cells are released through
- * layout_restart_free_cell so the transaction ledger sees them, and nothing
- * is redrawn, announced or resized. Geometry is repaired but no resize record
- * is produced, because final dimensions are not known until scrollbar widths
- * have been derived, and a record staged against intermediate dimensions
- * would carry the wrong old size to the child.
- *
- * Removal also repairs the saved tree, which layout_close_pane does not. A
- * restored window can arrive zoomed, carrying a serialized saved tree that
- * references the pane being removed, and there is no later unzoom to reconcile
- * it against.
- */
-void
-layout_restart_fix_panes(struct window *w)
+/* Alternate screens have no reserved scrollbar. The decoded screen is
+ * not yet installed on the candidate pane when this check runs. */
+int
+layout_restart_check_pane(struct window_pane *wp, int alternate, char **cause)
 {
-	struct window_pane	*wp;
-	struct layout_cell	*lc, *root = w->layout_root;
-	int			 status, sb_w, sb_pad;
-	u_int			 sx, sy;
+	struct layout_geometry	g;
+	int			reserve;
 
-	TAILQ_FOREACH(wp, &w->panes, entry) {
-		if ((lc = wp->layout_cell) == NULL)
-			continue;
-
-		wp->xoff = lc->g.xoff;
-		wp->yoff = lc->g.yoff;
-		sx = lc->g.sx;
-		sy = lc->g.sy;
-
-		status = window_pane_get_pane_status(wp);
-		if (!window_pane_is_floating(wp) &&
-		    layout_add_horizontal_border(root, lc, status)) {
-			if (status == PANE_STATUS_TOP)
-				wp->yoff++;
-			if (sy > 1)
-				sy--;
+	if (wp->layout_cell == NULL) /* Hidden by zoom. */
+		return (0);
+	reserve = !alternate && window_pane_scrollbar_reserve(wp);
+	g = layout_pane_geometry(wp, reserve);
+	if (wp->sx != g.sx || wp->sy != g.sy ||
+	    wp->xoff != g.xoff || wp->yoff != g.yoff) {
+		if (cause != NULL) {
+			xasprintf(cause, "restart pane %%%u geometry does not "
+			    "match its layout", wp->id);
 		}
-
-		if (window_pane_scrollbar_reserve(wp)) {
-			sb_w = wp->scrollbar_style.width;
-			sb_pad = wp->scrollbar_style.pad;
-			if (sb_w < 1)
-				sb_w = 1;
-			if (sb_pad < 0)
-				sb_pad = 0;
-			if (w->sb_pos == PANE_SCROLLBARS_LEFT) {
-				if ((int)sx - sb_w - sb_pad < PANE_MINIMUM) {
-					wp->xoff = wp->xoff +
-					    (int)sx - PANE_MINIMUM;
-					sx = PANE_MINIMUM;
-				} else {
-					sx = sx - sb_w - sb_pad;
-					wp->xoff = wp->xoff + sb_w + sb_pad;
-				}
-			} else if ((int)sx - sb_w - sb_pad < PANE_MINIMUM)
-				sx = PANE_MINIMUM;
-			else
-				sx = sx - sb_w - sb_pad;
-			wp->flags |= PANE_REDRAWSCROLLBAR;
-		}
-
-		wp->sx = sx;
-		wp->sy = sy;
+		return (-1);
 	}
-}
-
-/* Remove a cell and collapse its parent, as layout_destroy_cell does. */
-static void
-layout_restart_destroy_cell(struct window *w, struct layout_cell *lc,
-    struct layout_cell **lcroot)
-{
-	struct layout_cell	*lcother, *lcparent;
-	int			 change;
-
-	lcparent = lc->parent;
-	if (lcparent == NULL) {
-		if (*lcroot == lc)
-			*lcroot = NULL;
-		layout_restart_free_cell(lc);
-		return;
-	}
-
-	if (!layout_cell_is_tiled(lc)) {
-		TAILQ_REMOVE(&lcparent->cells, lc, entry);
-		layout_restart_free_cell(lc);
-		goto out;
-	}
-
-	lcother = layout_cell_get_neighbour(lc);
-	if (lcother != NULL) {
-		if (lcparent->type == LAYOUT_LEFTRIGHT)
-			change = lc->g.sx + 1;
-		else
-			change = lc->g.sy + 1;
-		layout_resize_adjust(w, lcother, lcparent->type, change);
-	} else
-		layout_remove_tile(w, lcparent);
-
-	TAILQ_REMOVE(&lcparent->cells, lc, entry);
-	layout_restart_free_cell(lc);
-
-out:
-	lc = TAILQ_FIRST(&lcparent->cells);
-	if (lc != NULL && TAILQ_NEXT(lc, entry) == NULL) {
-		TAILQ_REMOVE(&lcparent->cells, lc, entry);
-
-		lc->parent = lcparent->parent;
-		if (lc->parent == NULL) {
-			if (layout_cell_is_tiled(lc)) {
-				lc->g.xoff = 0;
-				lc->g.yoff = 0;
-			}
-			*lcroot = lc;
-		} else
-			TAILQ_REPLACE(&lc->parent->cells, lcparent, lc, entry);
-
-		layout_restart_free_cell(lcparent);
-	}
-}
-
-/* Take a pane out of the layout it is in, if it is in one. */
-void
-layout_restart_remove_pane(struct window *w, struct window_pane *wp)
-{
-	if (wp->layout_cell == NULL)
-		return;
-
-	layout_restart_destroy_cell(w, wp->layout_cell, &w->layout_root);
-	wp->layout_cell = NULL;
-
-	if (w->saved_layout_root != NULL && wp->saved_layout_cell != NULL) {
-		layout_restart_destroy_cell(w, wp->saved_layout_cell,
-		    &w->saved_layout_root);
-		wp->saved_layout_cell = NULL;
-	}
-
-	if (w->layout_root == NULL)
-		return;
-	layout_fix_offsets(w);
-	layout_restart_fix_panes(w);
+	if (reserve)
+		wp->flags |= PANE_REDRAWSCROLLBAR;
+	return (0);
 }

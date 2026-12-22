@@ -950,8 +950,8 @@ winlink_restart_create(struct session *s, struct window *w, int idx,
 	return (0);
 }
 
-/* Unlink a winlink from a session and return the window it referenced. */
-static struct window *
+/* Unlink a candidate winlink during rollback. */
+static void
 winlink_restart_remove(struct winlinks *wwl, struct winlink *wl)
 {
 	struct window	*w = wl->window;
@@ -962,37 +962,6 @@ winlink_restart_remove(struct winlinks *wwl, struct winlink *wl)
 	}
 	RB_REMOVE(winlinks, wwl, wl);
 	free(wl);
-	return (w);
-}
-
-/* Unlink a winlink, moving the current window on if it was the one. */
-struct window *
-session_restart_unlink(struct session *s, struct winlink *wl)
-{
-	struct winlink	*loop, *next = NULL, *previous = NULL;
-
-	winlink_stack_remove(&s->lastw, wl);
-	if (s->curw == wl) {
-		s->curw = NULL;
-		next = TAILQ_FIRST(&s->lastw);
-		if (next != NULL) {
-			winlink_stack_remove(&s->lastw, next);
-			s->curw = next;
-		} else {
-			RB_FOREACH(loop, winlinks, &s->windows) {
-				if (loop == wl)
-					break;
-				previous = loop;
-			}
-			if (previous == NULL) {
-				previous = RB_MAX(winlinks, &s->windows);
-				if (previous == wl)
-					previous = NULL;
-			}
-			s->curw = previous;
-		}
-	}
-	return (winlink_restart_remove(&s->windows, wl));
 }
 
 /* Tear down a candidate session and everything reached only through it. */

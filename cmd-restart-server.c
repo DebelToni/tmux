@@ -33,27 +33,26 @@ const struct cmd_entry cmd_restart_server_entry = {
 	.name = "restart-server",
 	.alias = NULL,
 
-	.args = { "", 0, 0, NULL },
-	.usage = "",
+	.args = { "b:n", 0, 0, NULL },
+	.usage = "[-n] [-b binary]",
 
 	.flags = 0,
 	.exec = cmd_restart_server_exec
 };
 
 static enum cmd_retval
-cmd_restart_server_exec(__unused struct cmd *self, struct cmdq_item *item)
+cmd_restart_server_exec(struct cmd *self, struct cmdq_item *item)
 {
+	struct args *args = cmd_get_args(self);
 	char	*cause = NULL;
 
-	if (server_restart_start(&cause) != 0) {
+	if (server_restart_start(item, args_get(args, 'b'),
+	    args_has(args, 'n'), &cause) != 0) {
 		cmdq_error(item, "%s", cause);
 		free(cause);
 		return (CMD_RETURN_ERROR);
 	}
 
-	/*
-	 * Past this point the replacement is due to run and this process is
-	 * releasing its clients, so the item never completes here.
-	 */
-	return (CMD_RETURN_WAIT);
+	/* Only a successful rehearsal returns here. */
+	return (CMD_RETURN_NORMAL);
 }

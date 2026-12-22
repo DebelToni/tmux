@@ -70,6 +70,12 @@ args_cmp(struct args_entry *a1, struct args_entry *a2)
 	return (a1->flag - a2->flag);
 }
 
+int
+args_restart_optional(const struct args_entry *entry)
+{
+	return ((entry->flags & ARGS_ENTRY_OPTIONAL_VALUE) != 0);
+}
+
 /* Find a flag in the arguments tree. */
 static struct args_entry *
 args_find(struct args *args, u_char flag)

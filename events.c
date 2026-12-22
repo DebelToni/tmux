@@ -39,6 +39,7 @@ static struct events_sinks events_sinks = TAILQ_HEAD_INITIALIZER(events_sinks);
 
 static u_int events_dispatching;
 static u_int events_generation;
+static int events_have_dead;
 
 /* Free an event sink. */
 static void
@@ -59,6 +60,7 @@ events_free_dead(void)
 		if (es->dead)
 			events_free_sink(es);
 	}
+	events_have_dead = 0;
 }
 
 /* Add an event sink. */
@@ -82,9 +84,10 @@ void
 events_remove_sink(struct events_sink *es)
 {
 	if (es != NULL && !es->dead) {
-		if (events_dispatching != 0)
+		if (events_dispatching != 0) {
 			es->dead = 1;
-		else
+			events_have_dead = 1;
+		} else
 			events_free_sink(es);
 	}
 }
@@ -108,7 +111,7 @@ events_fire(const char *name, struct event_payload *ep)
 		if (strcmp(es->name, name) == 0)
 			es->cb(name, ep, es->data);
 	}
-	if (--events_dispatching == 0)
+	if (--events_dispatching == 0 && events_have_dead)
 		events_free_dead();
 	event_payload_free(ep);
 }

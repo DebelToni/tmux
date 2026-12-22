@@ -514,6 +514,12 @@ cmd_wait_for_client_lost(struct client *c)
 	}
 }
 
+int
+cmd_wait_for_empty(void)
+{
+	return (RB_EMPTY(&wait_channels) && TAILQ_EMPTY(&wait_event_items));
+}
+
 void
 cmd_wait_for_flush(void)
 {

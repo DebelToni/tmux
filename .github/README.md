@@ -1,4 +1,18 @@
-# Welcome to tmux!
+# tmux 3.8a-toni
+
+Personal fork based on the upstream **3.8a** release. `main` contains the fork;
+`master` is an upstream snapshot. It needs no custom configuration.
+
+* Expanding a session in `choose-tree` scrolls to show its windows when they
+  would be clipped, keeping the session selected and retaining the preview.
+* On Linux, `restart-server` can replace the server executable while pane
+  processes keep running. **Read [the operating limits](../RESTART.md) first.**
+  This is experimental and cannot upgrade a running stock tmux server.
+
+Build from this checkout with `sh autogen.sh && ./configure && make`.
+The binary packages and release tarballs described below are upstream tmux.
+
+## Upstream overview
 
 tmux is a terminal multiplexer: it enables a number of terminals to be created,
 accessed, and controlled from a single screen. tmux may be detached from a
@@ -46,7 +60,7 @@ To get and build the latest from version control - note that this requires
 `autoconf`, `automake` and `pkg-config`:
 
 ~~~bash
-git clone https://github.com/tmux/tmux.git
+git clone --branch main https://github.com/DebelToni/tmux.git
 cd tmux
 sh autogen.sh
 ./configure && make
@@ -54,8 +68,8 @@ sh autogen.sh
 
 ## Contributing
 
-Bug reports, feature suggestions and especially code contributions are most
-welcome. Please send by email to:
+Report fork-specific problems to the fork, not upstream. For **upstream**
+bug reports, feature suggestions and contributions:
 
 tmux-users@googlegroups.com
 

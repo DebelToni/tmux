@@ -1514,26 +1514,6 @@ window_pane_wait_finish(struct window_pane *wp)
 	cmdq_continue(item);
 }
 
-void
-window_pane_wait_cancel(struct window_pane *wp)
-{
-	struct cmdq_item	*item = wp->wait_item;
-	struct client		*c;
-
-	if (item == NULL)
-		return;
-	wp->wait_item = NULL;
-
-	c = cmdq_get_client(item);
-	if (c != NULL && c->session == NULL) {
-		c->retval = 1;
-		c->exit_type = CLIENT_EXIT_RETURN;
-		free(c->exit_message);
-		c->exit_message = xstrdup("server restarted while waiting");
-	}
-	cmdq_continue(item);
-}
-
 static void
 window_pane_free_modes(struct window_pane *wp)
 {
@@ -3121,91 +3101,25 @@ window_pane_restart_set_event(struct window_pane *wp, int fd, char **cause)
 	return (0);
 }
 
-/*
- * Stage the one startup resize a restored pane owes its child.
- *
- * The record is the ordinary shape and joins the ordinary queue, but nothing
- * is delivered here: no event is fired and no ioctl is issued, because the
- * candidate is not published yet and its fd is not the child's until it is.
- * Delivery is window_pane_restart_enable_event's job.
- */
-int
-window_pane_restart_stage_resize(struct window_pane *wp, u_int sx, u_int sy,
-    __unused char **cause)
-{
-	struct window_pane_resize	*r;
-
-	if (sx == wp->sx && sy == wp->sy)
-		return (0);
-
-	r = xcalloc(1, sizeof *r);
-	if (r == NULL)
-		return (-1);
-	r->osx = wp->sx;
-	r->osy = wp->sy;
-	r->sx = sx;
-	r->sy = sy;
-	TAILQ_INSERT_TAIL(&wp->resize_queue, r, entry);
-
-	wp->sx = sx;
-	wp->sy = sy;
-	return (0);
-}
-
-/*
- * The resize is sent synchronously rather than left for server_client_loop,
- * because a child that reads before the deferred timer fires would see the
- * old geometry and draw against it.
- *
- * The ordinary sender calls fatal when the ioctl fails, which is not
- * available here: this runs after publication, where the policy is to report
- * one cause and let the caller decide. So the winsize construction is
- * repeated in a checked form rather than reused.
- */
 int
 window_pane_restart_enable_event(struct window_pane *wp, char **cause)
 {
-	struct window_pane_resize	*r;
-	struct winsize			 ws;
-
-	r = TAILQ_FIRST(&wp->resize_queue);
-	if (r != NULL) {
-		if (TAILQ_NEXT(r, entry) != NULL) {
-			xasprintf(cause,
-			    "restart pane has more than one staged resize");
-			return (-1);
-		}
-		if (wp->fd != -1) {
-			memset(&ws, 0, sizeof ws);
-			ws.ws_col = r->sx;
-			ws.ws_row = r->sy;
-			ws.ws_xpixel = wp->window->xpixel * ws.ws_col;
-			ws.ws_ypixel = wp->window->ypixel * ws.ws_row;
-			if (ioctl(wp->fd, TIOCSWINSZ, &ws) == -1) {
-				xasprintf(cause,
-				    "restart pane resize delivery failed");
-				return (-1);
-			}
-		}
-		TAILQ_REMOVE(&wp->resize_queue, r, entry);
-		free(r);
+	if (wp->event != NULL &&
+	    bufferevent_enable(wp->event, EV_READ|EV_WRITE) != 0) {
+		xasprintf(cause, "cannot arm restart pane %%%u", wp->id);
+		return (-1);
 	}
-
-	if (wp->event != NULL)
-		bufferevent_enable(wp->event, EV_READ|EV_WRITE);
 	return (0);
 }
 
 /*
- * Severs the layout back-pointers before the pane is freed, so a later
- * layout_free_cell cannot read or write through the freed pane if the
- * candidate layout was not repaired first.
+ * Severs the layout back-pointers before the pane is freed, so later
+ * layout teardown cannot reach the freed pane.
  */
 static void
 window_pane_restart_teardown(struct window_pane *wp)
 {
-	struct window_pane_resize	*r;
-	int				 i;
+	int	i;
 
 	if (wp->layout_cell != NULL) {
 		wp->layout_cell->wp = NULL;
@@ -3219,11 +3133,6 @@ window_pane_restart_teardown(struct window_pane *wp)
 	if (wp->event != NULL) {
 		bufferevent_free(wp->event);
 		wp->event = NULL;
-	}
-	while (!TAILQ_EMPTY(&wp->resize_queue)) {
-		r = TAILQ_FIRST(&wp->resize_queue);
-		TAILQ_REMOVE(&wp->resize_queue, r, entry);
-		free(r);
 	}
 	/* bufferevent_new does not own the descriptor, so close it here. */
 	if (wp->fd != -1) {
@@ -3309,54 +3218,6 @@ window_pane_restart_release(struct window_pane_tree *root,
     struct window_pane *wp)
 {
 	window_pane_restart_detach(root, wp);
-	window_pane_restart_teardown(wp);
-}
-
-void
-window_pane_restart_remove(struct window_pane_tree *root,
-    struct window_pane *wp)
-{
-	struct window		*w = wp->window;
-	struct window_pane	*next, *previous, *modal_last = NULL;
-	int			 active;
-
-	if (w != NULL) {
-		active = (w->active == wp);
-		if (w->modal == wp) {
-			modal_last = w->modal_last;
-			w->modal = NULL;
-			w->modal_last = NULL;
-		}
-		if (w->modal_last == wp)
-			w->modal_last = NULL;
-		if (w->was_zoomed == wp)
-			w->was_zoomed = NULL;
-		if (modal_last == wp)
-			modal_last = NULL;
-
-		previous = TAILQ_PREV(wp, window_panes, entry);
-		if (window_has_pane(w, wp))
-			TAILQ_REMOVE(&w->panes, wp, entry);
-		if (window_pane_restart_in_z(w, wp))
-			TAILQ_REMOVE(&w->z_index, wp, zentry);
-		window_pane_stack_remove(&w->last_panes, wp);
-
-		if (active) {
-			next = modal_last;
-			if (next == NULL)
-				next = TAILQ_FIRST(&w->last_panes);
-			if (next == NULL)
-				next = previous;
-			if (next == NULL)
-				next = TAILQ_LAST(&w->panes, window_panes);
-			w->active = next;
-			if (next != NULL) {
-				window_pane_stack_remove(&w->last_panes, next);
-				next->flags |= PANE_CHANGED;
-			}
-		}
-	}
-	RB_REMOVE(window_pane_tree, root, wp);
 	window_pane_restart_teardown(wp);
 }
 

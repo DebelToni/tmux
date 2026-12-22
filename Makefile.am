@@ -4,13 +4,13 @@ CLEANFILES = tmux.1.mdoc tmux.1.man cmd-parse.c
 
 # Distribution tarball options.
 EXTRA_DIST = \
-	CHANGES README COPYING example_tmux.conf \
+	CHANGES README RESTART.md COPYING example_tmux.conf \
 	osdep-*.c mdoc2man.awk tmux.1
 dist_EXTRA_tmux_SOURCES = compat/*.[ch]
 
 # Preprocessor flags.
 AM_CPPFLAGS += @XOPEN_DEFINES@ \
-	-DTMUX_VERSION='"@VERSION@"' \
+	-DTMUX_VERSION='"@VERSION@-toni"' \
 	-DTMUX_CONF='"$(sysconfdir)/tmux.conf:~/.tmux.conf:$$XDG_CONFIG_HOME/tmux/tmux.conf:~/.config/tmux/tmux.conf"' \
 	-DTMUX_LOCK_CMD='"@DEFAULT_LOCK_CMD@"' \
 	-DTMUX_TERM='"@DEFAULT_TERM@"' \
@@ -195,14 +195,14 @@ dist_tmux_SOURCES = \
 	regsub.c \
 	resize.c \
 	restart-apply.c \
-	restart-exec.c \
-	restart-exec.h \
 	cmd-restart-server.c \
 	server-restart.c \
-	server-restart-private.h \
 	restart-codec-private.h \
 	restart-codec.c \
 	restart-codec.h \
+	restart-keys.c \
+	restart-keys.h \
+	restart-options.h \
 	restart-screen.c \
 	restart-state-private.h \
 	restart-state.c \

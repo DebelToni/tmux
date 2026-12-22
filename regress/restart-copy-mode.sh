@@ -1,5 +1,7 @@
 #!/bin/sh
 
+[ "$(uname -s)" = Linux ] || exit 0
+
 PATH=/bin:/usr/bin
 TERM=screen
 LC_ALL=C.UTF-8

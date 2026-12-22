@@ -29,7 +29,55 @@
 #define RESTART_MODE_MASK 0x1fffffU
 #define RESTART_ATTR_MASK 0x7fffU
 #define RESTART_CELL_FLAG_MASK 0x0fU
-#define RESTART_LINE_FLAG_MASK 0x3fU
+
+/*
+ * Packed grid version 1. Integers are big endian. Inline flags and attributes
+ * use the grid flag/attribute bit numbers, but no C structs go on the wire.
+ *
+ * Header: version; sx, sy, hsize, hlimit, hscrolled; flags; scroll counters
+ * (added, collected, generation); byte length of rows; glyph count (all u32).
+ * Row: cellused, cellsize, extended count, flags (u16 each); time (u32);
+ * OSC 133 columns (four u16) and exit status (u8); then cell codes.
+ * Simple cell: flags, attr, fg, bg (u8 each), then one byte. With RUN set,
+ * a u16 count precedes the bytes; with REPEAT also set, one byte fills the run.
+ * Extended cell: EXTENDED tag, flags (u8), attr (u16), character, fg, bg, us,
+ * link (u32 each). Colours are the same signed encoding as other cells.
+ *
+ * Character: native size and width in the top byte; the low 24 bits hold
+ * inline bytes (first byte least significant) or a zero-based glyph number.
+ * Tabs instead store just their width. After the rows, each glyph is stored
+ * as its u8 size and literal UTF-8 bytes, independent of the process table.
+ */
+#define RESTART_GRID_VERSION 1U
+#define RESTART_GRID_HEADER 48U
+#define RESTART_GRID_ROW 21U
+#define RESTART_GRID_EXT 24U
+#define RESTART_GRID_MAX_LINES (8U * 1024 * 1024)
+#define RESTART_GRID_LINE_FLAGS 0x1fbU /* all but DEAD */
+#define RESTART_GRID_SIMPLE_FLAGS 0x67U /* 256 colours, padding, no palette, cleared */
+#define RESTART_GRID_EXT_FLAGS 0xe4U /* padding, no palette, cleared, tab */
+#define RESTART_GRID_RUN 0x10U
+#define RESTART_GRID_REPEAT 0x80U
+#define RESTART_GLYPH_INDEX 0xffffffU
+#define RESTART_GLYPH_MAX (RESTART_GLYPH_INDEX + 1U)
+#define RESTART_GLYPH_PAGE 4096U
+#define RESTART_GLYPH_SIZE(uc) (((uc) >> 24) & 0x1fU)
+#define RESTART_GLYPH_WIDTH(uc) ((uc) >> 29)
+/* Allows for tmux's two RB-tree links and malloc overhead per interned item. */
+#define RESTART_GLYPH_ALLOCATION 128U
+
+struct restart_glyph_writer {
+	uint32_t		*pages[RESTART_GLYPH_MAX / RESTART_GLYPH_PAGE];
+	struct utf8_data	*glyphs;
+	size_t			 count, capacity;
+};
+
+struct restart_grid_view {
+	const u_char	*rows, *glyphs, *end;
+	uint32_t	 sx, sy, hsize, hlimit, hscrolled, flags;
+	uint32_t	 added, collected, generation, glyph_count;
+	size_t		 line_count;
+};
 
 enum restart_palette_record {
 	RESTART_PALETTE_FG = 1,
@@ -53,23 +101,6 @@ enum restart_screen_record {
 	RESTART_SCREEN_IMAGES,
 	RESTART_SCREEN_SAVED_IMAGES,
 	RESTART_SCREEN_PROGRESS
-};
-
-enum restart_grid_record {
-	RESTART_GRID_DIMENSIONS = 1,
-	RESTART_GRID_FLAGS,
-	RESTART_GRID_COUNTERS,
-	RESTART_GRID_LINE
-};
-
-enum restart_line_record {
-	RESTART_LINE_INDEX = 1,
-	RESTART_LINE_FLAGS,
-	RESTART_LINE_TIME,
-	RESTART_LINE_OSC133,
-	RESTART_LINE_CELLUSED,
-	RESTART_LINE_CELLSIZE,
-	RESTART_LINE_CELL
 };
 
 enum restart_link_record {
@@ -107,7 +138,8 @@ enum restart_parser_record {
 	RESTART_PARSER_UTF8,
 	RESTART_PARSER_UTF8_STARTED,
 	RESTART_PARSER_LAST_UTF8,
-	RESTART_PARSER_FLAGS
+	RESTART_PARSER_FLAGS,
+	RESTART_PARSER_PENDING
 };
 
 /* Encode a signed value as unsigned. */
@@ -242,48 +274,48 @@ restart_cell_capture(const struct grid_cell *gc, struct restart_cell *out,
 	return (0);
 }
 
-/* Build a cell from a captured one. */
-int
-restart_cell_build(const struct restart_cell *in, struct grid_cell *gc,
-    char **cause)
+/* Check a completed character or combining sequence without consulting locale. */
+static int
+restart_utf8_valid(const u_char *data, size_t size)
 {
-	u_int i;
-	if (in->size == 0 || in->size > UTF8_SIZE) {
-		restart_set_cause(cause, "invalid restart cell");
-		return (-1);
-	}
+	u_int i, j, n;
+	u_char ch;
 
-	for (i = 0; i < in->size;) {
-		u_int n, j;
-		u_char ch = in->data[i];
-
-		if (ch <= 0x7f) {
-			i++;
-			continue;
-		}
-		if (ch >= 0xc2 && ch <= 0xdf)
+	for (i = 0; i < size; i += n) {
+		ch = data[i];
+		if (ch <= 0x7f)
+			n = 1;
+		else if (ch >= 0xc2 && ch <= 0xdf)
 			n = 2;
 		else if (ch >= 0xe0 && ch <= 0xef)
 			n = 3;
 		else if (ch >= 0xf0 && ch <= 0xf4)
 			n = 4;
 		else
-			goto invalid;
-		if (i + n > in->size)
-			goto invalid;
-		if ((ch == 0xe0 && in->data[i + 1] < 0xa0) ||
-		    (ch == 0xed && in->data[i + 1] > 0x9f) ||
-		    (ch == 0xf0 && in->data[i + 1] < 0x90) ||
-		    (ch == 0xf4 && in->data[i + 1] > 0x8f))
-			goto invalid;
+			return (0);
+		if (n > size - i ||
+		    (ch == 0xe0 && data[i + 1] < 0xa0) ||
+		    (ch == 0xed && data[i + 1] > 0x9f) ||
+		    (ch == 0xf0 && data[i + 1] < 0x90) ||
+		    (ch == 0xf4 && data[i + 1] > 0x8f))
+			return (0);
 		for (j = 1; j < n; j++) {
-			if ((in->data[i + j] & 0xc0) != 0x80)
-				goto invalid;
+			if ((data[i + j] & 0xc0) != 0x80)
+				return (0);
 		}
-		i += n;
 	}
+	return (1);
+}
+
+/* Build a cell from a captured one. */
+int
+restart_cell_build(const struct restart_cell *in, struct grid_cell *gc,
+    char **cause)
+{
+	u_int i;
 
 	if (in->size == 0 || in->size > UTF8_SIZE ||
+	    !restart_utf8_valid(in->data, in->size) ||
 	    ((in->flags & 0x08) ? in->width != in->size :
 	    (in->width > 2 && in->width != 0xff)) ||
 	    (in->flags & ~RESTART_CELL_FLAG_MASK) != 0 ||
@@ -323,9 +355,6 @@ restart_cell_build(const struct restart_cell *in, struct grid_cell *gc,
 	gc->us = in->us;
 	gc->link = in->link;
 	return (0);
-invalid:
-	restart_set_cause(cause, "invalid restart cell UTF-8");
-	return (-1);
 }
 
 /* Free captured bytes. */
@@ -346,18 +375,6 @@ restart_string_list_free(struct restart_string_list *list)
 		free(list->items[i]);
 	free(list->items);
 	memset(list, 0, sizeof *list);
-}
-
-/* Free a captured grid. */
-static void
-restart_grid_free(struct restart_grid *grid)
-{
-	size_t i;
-
-	for (i = 0; i < grid->line_count; i++)
-		free(grid->lines[i].cells);
-	free(grid->lines);
-	memset(grid, 0, sizeof *grid);
 }
 
 /* Free captured hyperlinks. */
@@ -397,6 +414,7 @@ restart_parser_free(struct restart_parser *parser)
 	restart_bytes_free(&parser->intermediate);
 	restart_bytes_free(&parser->parameter);
 	restart_bytes_free(&parser->input);
+	restart_bytes_free(&parser->pending);
 	memset(parser, 0, sizeof *parser);
 }
 
@@ -407,9 +425,8 @@ restart_screen_free(struct restart_screen *screen)
 	free(screen->title);
 	free(screen->path);
 	restart_string_list_free(&screen->titles);
-	restart_grid_free(&screen->grid);
-	if (screen->have_saved_grid)
-		restart_grid_free(&screen->saved_grid);
+	restart_bytes_free(&screen->grid.packed);
+	restart_bytes_free(&screen->saved_grid.packed);
 	restart_bytes_free(&screen->tabs);
 	restart_links_free(&screen->links);
 #ifdef ENABLE_SIXEL
@@ -609,89 +626,6 @@ fail:
 }
 #endif
 
-/* Capture a grid. */
-static int
-restart_grid_capture(const struct grid *gd, struct restart_grid *out,
-    struct restart_budget *budget, char **cause)
-{
-	const struct grid_line *gl;
-	struct restart_line *line;
-	struct grid_cell gc;
-	size_t line_count, y;
-	u_int x;
-
-	memset(out, 0, sizeof *out);
-	if (gd->sx < 1 || gd->sx > RESTART_MAX_DIMENSION || gd->sy < 1 ||
-	    gd->sy > RESTART_MAX_DIMENSION || gd->hscrolled > gd->hsize ||
-	    restart_size_add(gd->hsize, gd->sy, &line_count) != 0 ||
-	    line_count > RESTART_MAX_RECORDS) {
-		restart_set_cause(cause, "invalid grid dimensions");
-		return (-1);
-	}
-	out->sx = gd->sx;
-	out->sy = gd->sy;
-	out->hsize = gd->hsize;
-	out->hlimit = gd->hlimit;
-	out->hscrolled = gd->hscrolled;
-	out->flags = gd->flags & GRID_HISTORY;
-	out->scroll_added = gd->scroll_added;
-	out->scroll_collected = gd->scroll_collected;
-	out->scroll_generation = gd->scroll_generation;
-	out->lines = restart_calloc(budget, line_count, sizeof *out->lines,
-	    cause);
-	if (out->lines == NULL)
-		return (-1);
-	out->line_count = line_count;
-	for (y = 0; y < line_count; y++) {
-		gl = &gd->linedata[y];
-		line = &out->lines[y];
-		if (gl->flags & GRID_LINE_DEAD) {
-			restart_set_cause(cause,
-			    "dead grid line in restart state");
-			return (-1);
-		}
-		if (gl->flags & GRID_LINE_WRAPPED)
-			line->flags |= 0x01;
-		if (gl->flags & GRID_LINE_START_PROMPT)
-			line->flags |= 0x02;
-		if (gl->flags & GRID_LINE_SECOND_PROMPT)
-			line->flags |= 0x04;
-		if (gl->flags & GRID_LINE_START_COMMAND)
-			line->flags |= 0x08;
-		if (gl->flags & GRID_LINE_START_OUTPUT)
-			line->flags |= 0x10;
-		if (gl->flags & GRID_LINE_END_OUTPUT)
-			line->flags |= 0x20;
-		line->time = gl->time;
-		line->prompt_col = gl->osc133_data.prompt_col;
-		line->command_col = gl->osc133_data.cmd_col;
-		line->output_start_col = gl->osc133_data.out_start_col;
-		line->output_end_col = gl->osc133_data.out_end_col;
-		line->exit_status = gl->osc133_data.exit_status;
-		line->cellused = gl->cellused;
-		line->cellsize = gl->cellsize;
-		if (line->cellused > line->cellsize ||
-		    line->cellsize > gd->sx) {
-			restart_set_cause(cause, "invalid grid line size");
-			return (-1);
-		}
-		if (line->cellsize == 0)
-			continue;
-		line->cells = restart_calloc(budget, line->cellsize,
-		    sizeof *line->cells, cause);
-		if (line->cells == NULL)
-			return (-1);
-		for (x = 0; x < line->cellsize; x++) {
-			grid_get_cell((struct grid *)gd, x, y, &gc);
-			gc.flags &= ~GRID_FLAG_SELECTED;
-			if (restart_cell_capture(&gc, &line->cells[x],
-			    cause) != 0)
-				return (-1);
-		}
-	}
-	return (0);
-}
-
 /* Check a captured hyperlink number is present. */
 static int
 restart_captured_link_exists(const struct restart_links *links, uint32_t inner)
@@ -710,24 +644,6 @@ restart_captured_link_exists(const struct restart_links *links, uint32_t inner)
 	return (0);
 }
 
-/* Drop cell links with no hyperlink behind them. */
-static void
-restart_grid_normalize_links(struct restart_grid *grid,
-    const struct restart_links *links)
-{
-	size_t y;
-	u_int x;
-
-	for (y = 0; y < grid->line_count; y++) {
-		for (x = 0; x < grid->lines[y].cellsize; x++) {
-			if (grid->lines[y].cells[x].link != 0 &&
-			    !restart_captured_link_exists(links,
-			    grid->lines[y].cells[x].link))
-				grid->lines[y].cells[x].link = 0;
-		}
-	}
-}
-
 /* Capture a pane's screen. */
 static int
 restart_screen_capture(const struct window_pane *wp,
@@ -743,8 +659,7 @@ restart_screen_capture(const struct window_pane *wp,
 	if (s->path != NULL &&
 	    restart_capture_string(s->path, &out->path, budget, cause) != 0)
 		return (-1);
-	if (restart_titles_capture(s, &out->titles, budget, cause) != 0 ||
-	    restart_grid_capture(s->grid, &out->grid, budget, cause) != 0)
+	if (restart_titles_capture(s, &out->titles, budget, cause) != 0)
 		return (-1);
 	out->cx = s->cx;
 	out->cy = s->cy;
@@ -766,12 +681,7 @@ restart_screen_capture(const struct window_pane *wp,
 	    &s->saved_cell, &out->saved.cell, cause) != 0)
 		return (-1);
 	out->saved.grid_flags = s->saved_flags & GRID_HISTORY;
-	if (s->saved_grid != NULL) {
-		out->have_saved_grid = 1;
-		if (restart_grid_capture(s->saved_grid, &out->saved_grid,
-		    budget, cause) != 0)
-			return (-1);
-	}
+	out->have_saved_grid = s->saved_grid != NULL;
 	tabsize = (s->grid->sx + 7) / 8;
 	if (restart_capture_bytes(s->tabs, tabsize, &out->tabs, budget,
 	    cause) != 0)
@@ -783,9 +693,9 @@ restart_screen_capture(const struct window_pane *wp,
 	if (restart_links_capture(s->hyperlinks, &out->links, budget,
 	    cause) != 0)
 		return (-1);
-	restart_grid_normalize_links(&out->grid, &out->links);
-	if (out->have_saved_grid)
-		restart_grid_normalize_links(&out->saved_grid, &out->links);
+	if (out->saved.cell.link != 0 &&
+	    !restart_captured_link_exists(&out->links, out->saved.cell.link))
+		out->saved.cell.link = 0;
 #ifdef ENABLE_SIXEL
 	if (restart_images_capture(s, 0, &out->images, budget, cause) != 0 ||
 	    restart_images_capture(s, 1, &out->saved_images, budget,
@@ -889,9 +799,10 @@ restart_parser_build(const struct restart_parser *in,
 
 /* Capture a pane's parser. */
 static int
-restart_parser_capture(const struct input_ctx *ictx,
+restart_parser_capture(struct input_ctx *ictx,
     struct restart_parser *out, struct restart_budget *budget, char **cause)
 {
+	struct evbuffer			*pending = input_pending(ictx);
 	struct input_parser_state	 ips;
 	int				 error = -1;
 
@@ -918,7 +829,9 @@ restart_parser_capture(const struct input_ctx *ictx,
 	    restart_capture_bytes(ips.param_buf, ips.param_len,
 	    &out->parameter, budget, cause) != 0 ||
 	    restart_capture_bytes(ips.input_buf, ips.input_len, &out->input,
-	    budget, cause) != 0)
+	    budget, cause) != 0 ||
+	    restart_capture_bytes(EVBUFFER_DATA(pending), EVBUFFER_LENGTH(pending),
+	    &out->pending, budget, cause) != 0)
 		goto out;
 	out->input_end = ips.input_end;
 	out->utf8_started = ips.utf8started;
@@ -1063,98 +976,296 @@ restart_write_string_list(struct restart_writer *rw,
 	return (restart_write_container_end(rw, &scope, cause));
 }
 
-/* Write a grid. */
+/* Validate dimensions without assuming that saved and active sizes match. */
+static int
+restart_grid_dimensions(u_int sx, u_int sy, u_int hsize, u_int hscrolled,
+    size_t *lines)
+{
+	return (sx != 0 && sx <= RESTART_MAX_DIMENSION && sy != 0 &&
+	    sy <= RESTART_MAX_DIMENSION && hscrolled <= hsize &&
+	    restart_size_add(hsize, sy, lines) == 0 &&
+	    *lines <= RESTART_GRID_MAX_LINES);
+}
+
+/* Check the bits and inline bytes shared by native and packed characters. */
+static int
+restart_grid_character_valid(utf8_char uc, u_char flags)
+{
+	u_int size = RESTART_GLYPH_SIZE(uc), width = RESTART_GLYPH_WIDTH(uc);
+	u_char data[3] = { uc, uc >> 8, uc >> 16 };
+
+	if (flags & GRID_FLAG_TAB)
+		return (uc != 0 && uc <= UTF8_SIZE &&
+		    (flags & (GRID_FLAG_PADDING|GRID_FLAG_CLEARED)) == 0);
+	if (flags & GRID_FLAG_PADDING)
+		return (width == 1 && (size == 0 || (size == 1 && data[0] == '!')) &&
+		    (flags & GRID_FLAG_CLEARED) == 0);
+	if (width < 1 || width > 3 || size == 0 || size > UTF8_SIZE)
+		return (0);
+	return (size > 3 || restart_utf8_valid(data, size));
+}
+
+/* Translate an interned character once per source table index. */
+static int
+restart_grid_write_glyph(struct restart_glyph_writer **gwp, utf8_char *uc,
+    char **cause)
+{
+	struct restart_glyph_writer *gw = *gwp;
+	struct utf8_data *glyph, *new;
+	uint32_t index = *uc & RESTART_GLYPH_INDEX, *id, **page;
+	size_t capacity;
+
+	if (gw == NULL) {
+		*gwp = gw = calloc(1, sizeof *gw);
+		if (gw == NULL)
+			goto nomem;
+	}
+	page = &gw->pages[index / RESTART_GLYPH_PAGE];
+	if (*page == NULL) {
+		*page = calloc(RESTART_GLYPH_PAGE, sizeof **page);
+		if (*page == NULL)
+			goto nomem;
+	}
+	id = &(*page)[index % RESTART_GLYPH_PAGE];
+	if (*id == 0) {
+		if (gw->count == gw->capacity) {
+			capacity = gw->capacity == 0 ? 32 : gw->capacity * 2;
+			if (capacity > RESTART_GLYPH_MAX)
+				goto invalid;
+			new = reallocarray(gw->glyphs, capacity, sizeof *new);
+			if (new == NULL)
+				goto nomem;
+			gw->glyphs = new;
+			gw->capacity = capacity;
+		}
+		glyph = &gw->glyphs[gw->count];
+		utf8_to_data(*uc, glyph);
+		if (!restart_utf8_valid(glyph->data, glyph->size))
+			goto invalid;
+		*id = ++gw->count;
+	} else if (gw->glyphs[*id - 1].size != RESTART_GLYPH_SIZE(*uc))
+		goto invalid;
+	*uc = (*uc & ~RESTART_GLYPH_INDEX) | (*id - 1);
+	return (0);
+
+invalid:
+	restart_set_cause(cause, "invalid interned grid character");
+	return (-1);
+nomem:
+	restart_set_cause(cause, "out of memory");
+	return (-1);
+}
+
+static void
+restart_grid_glyph_writer_free(struct restart_glyph_writer *gw)
+{
+	size_t i;
+
+	if (gw == NULL)
+		return;
+	for (i = 0; i < nitems(gw->pages); i++)
+		free(gw->pages[i]);
+	free(gw->glyphs);
+	free(gw);
+}
+
+/* Append a row directly from native entries, never fetching full grid cells. */
+static int
+restart_grid_write_row(struct restart_writer *rw, const struct grid_line *gl,
+    const struct restart_links *links, struct restart_glyph_writer **gwp,
+    u_char *row, size_t *allocation, char **cause)
+{
+	const struct grid_cell_entry *gce, *next;
+	const struct grid_extd_entry *gee;
+	u_char *p = row + RESTART_GRID_ROW, flags, ch;
+	u_int x, j, count, ext = 0, line_flags = gl->flags;
+	uint32_t link;
+	utf8_char uc;
+	int repeat;
+
+	/* No sx check: alternate-screen resize can leave cells beyond sx. */
+	if (gl->cellused > gl->cellsize || gl->cellsize > RESTART_MAX_DIMENSION ||
+	    (line_flags & ~RESTART_GRID_LINE_FLAGS) != 0 ||
+	    (gl->cellsize != 0 && gl->celldata == NULL))
+		goto invalid;
+	for (x = 0; x < gl->cellsize; x += count) {
+		gce = &gl->celldata[x];
+		count = 1;
+		if (gce->flags & GRID_FLAG_EXTENDED) {
+			if (gce->offset >= gl->extdsize || gl->extddata == NULL)
+				goto invalid;
+			gee = &gl->extddata[gce->offset];
+			flags = gee->flags & ~(GRID_FLAG_SELECTED|GRID_FLAG_EXTENDED);
+			uc = gee->data;
+			if ((flags & ~RESTART_GRID_EXT_FLAGS) != 0 ||
+			    (gee->attr & ~RESTART_ATTR_MASK) != 0 ||
+			    !restart_colour_valid(gee->fg) ||
+			    !restart_colour_valid(gee->bg) ||
+			    !restart_colour_valid(gee->us) ||
+			    !restart_grid_character_valid(uc, flags))
+				goto invalid;
+			if (!(flags & GRID_FLAG_TAB) && RESTART_GLYPH_SIZE(uc) > 3 &&
+			    restart_grid_write_glyph(gwp, &uc, cause) != 0)
+				return (-1);
+			link = gee->link;
+			if (link != 0 && !restart_captured_link_exists(links, link))
+				link = 0; /* tmux may have evicted it */
+			p[0] = GRID_FLAG_EXTENDED;
+			p[1] = flags;
+			restart_put16(p + 2, gee->attr);
+			restart_put32(p + 4, uc);
+			restart_put32(p + 8, restart_s32_encode(gee->fg));
+			restart_put32(p + 12, restart_s32_encode(gee->bg));
+			restart_put32(p + 16, restart_s32_encode(gee->us));
+			restart_put32(p + 20, link);
+			p += RESTART_GRID_EXT;
+			ext++;
+			line_flags |= GRID_LINE_EXTENDED;
+			if (link != 0)
+				line_flags |= GRID_LINE_HYPERLINK;
+			continue;
+		}
+		flags = gce->flags & ~GRID_FLAG_SELECTED;
+		if ((flags & ~RESTART_GRID_SIMPLE_FLAGS) != 0 ||
+		    (flags & (GRID_FLAG_PADDING|GRID_FLAG_CLEARED)) ==
+		    (GRID_FLAG_PADDING|GRID_FLAG_CLEARED))
+			goto invalid;
+		ch = gce->data.data;
+		repeat = 1;
+		for (j = x + 1; j < gl->cellsize; j++) {
+			next = &gl->celldata[j];
+			if ((next->flags & ~GRID_FLAG_SELECTED) != flags ||
+			    next->data.attr != gce->data.attr ||
+			    next->data.fg != gce->data.fg ||
+			    next->data.bg != gce->data.bg)
+				break;
+			repeat &= next->data.data == ch;
+		}
+		count = j - x;
+		p[0] = flags;
+		p[1] = gce->data.attr;
+		p[2] = gce->data.fg;
+		p[3] = gce->data.bg;
+		p += 4;
+		if (count > 1) {
+			p[-4] |= RESTART_GRID_RUN;
+			if (repeat)
+				p[-4] |= RESTART_GRID_REPEAT;
+			restart_put16(p, count);
+			p += 2;
+		}
+		if (repeat)
+			*p++ = ch;
+		else {
+			for (j = 0; j < count; j++)
+				*p++ = gce[j].data.data;
+		}
+	}
+	restart_put16(row, gl->cellused);
+	restart_put16(row + 2, gl->cellsize);
+	restart_put16(row + 4, ext);
+	restart_put16(row + 6, line_flags);
+	restart_put32(row + 8, gl->time);
+	restart_put16(row + 12, gl->osc133_data.prompt_col);
+	restart_put16(row + 14, gl->osc133_data.cmd_col);
+	restart_put16(row + 16, gl->osc133_data.out_start_col);
+	restart_put16(row + 18, gl->osc133_data.out_end_col);
+	row[20] = gl->osc133_data.exit_status;
+	if (restart_size_add(*allocation,
+	    gl->cellsize * sizeof *gl->celldata + ext * sizeof *gl->extddata,
+	    allocation) != 0)
+		goto invalid;
+	return (restart_write_raw(rw, row, p - row, cause));
+
+invalid:
+	restart_set_cause(cause, "invalid live grid row");
+	return (-1);
+}
+
+/* Write a grid, using one reusable row buffer and a sparse glyph index. */
 static int
 restart_write_grid(struct restart_writer *rw,
     struct restart_write_scope *parent, uint16_t type,
-    const struct restart_grid *grid, char **cause)
+    const struct restart_grid *packed, const struct grid *gd,
+    const struct restart_links *links, char **cause)
 {
-	struct restart_write_scope scope, line_scope;
-	u_char data[20];
-	u_char osc[9];
-	u_char *cell_data;
-	size_t y;
-	u_int x;
+	struct restart_write_scope scope;
+	struct restart_glyph_writer *gw = NULL;
+	struct utf8_data *glyph;
+	u_char header[RESTART_GRID_HEADER] = { 0 }, *row;
+	u_char data[1 + UTF8_SIZE];
+	size_t lines, y, i, rows_size, allocation;
+	int error = -1;
 
-	if (restart_write_container_begin(rw, parent, type,
-	    RESTART_RECORD_REQUIRED, &scope, cause) != 0)
-		return (-1);
-	restart_put32(data, grid->sx);
-	restart_put32(data + 4, grid->sy);
-	restart_put32(data + 8, grid->hsize);
-	restart_put32(data + 12, grid->hlimit);
-	restart_put32(data + 16, grid->hscrolled);
-	if (restart_write_record(rw, &scope, RESTART_GRID_DIMENSIONS,
-	    RESTART_RECORD_REQUIRED, data, 20, cause) != 0 ||
-	    restart_write_u32(rw, &scope, RESTART_GRID_FLAGS, grid->flags,
-	    cause) != 0)
-		return (-1);
-	restart_put32(data, grid->scroll_added);
-	restart_put32(data + 4, grid->scroll_collected);
-	restart_put32(data + 8, grid->scroll_generation);
-	if (restart_write_record(rw, &scope, RESTART_GRID_COUNTERS,
-	    RESTART_RECORD_REQUIRED, data, 12, cause) != 0)
-		return (-1);
-	for (y = 0; y < grid->line_count; y++) {
-		const struct restart_line *line = &grid->lines[y];
-
-		if (restart_write_container_begin(rw, &scope,
-		    RESTART_GRID_LINE, RESTART_RECORD_REQUIRED, &line_scope,
-		    cause) != 0 ||
-		    restart_write_u32(rw, &line_scope, RESTART_LINE_INDEX, y,
-		    cause) != 0 ||
-		    restart_write_u16(rw, &line_scope, RESTART_LINE_FLAGS,
-		    line->flags, cause) != 0 ||
-		    restart_write_u32(rw, &line_scope, RESTART_LINE_TIME,
-		    line->time, cause) != 0)
+	rw->features |= RESTART_FEATURE_PACKED_GRID;
+	if (gd == NULL) {
+		if (restart_budget_charge(&rw->budget, packed->allocation, cause) != 0 ||
+		    restart_budget_charge(&rw->budget, packed->packed.size, cause) != 0)
 			return (-1);
-		restart_put16(osc, line->prompt_col);
-		restart_put16(osc + 2, line->command_col);
-		restart_put16(osc + 4, line->output_start_col);
-		restart_put16(osc + 6, line->output_end_col);
-		osc[8] = line->exit_status;
-		if (restart_write_record(rw, &line_scope, RESTART_LINE_OSC133,
-		    RESTART_RECORD_REQUIRED, osc, sizeof osc, cause) != 0 ||
-		    restart_write_u16(rw, &line_scope, RESTART_LINE_CELLUSED,
-		    line->cellused, cause) != 0 ||
-		    restart_write_u16(rw, &line_scope, RESTART_LINE_CELLSIZE,
-		    line->cellsize, cause) != 0)
-			return (-1);
-		for (x = 0; x < line->cellsize; x++) {
-			cell_data = malloc(4 + 24 + line->cells[x].size);
-			if (cell_data == NULL) {
-				restart_set_cause(cause, "out of memory");
-				return (-1);
-			}
-			restart_put32(cell_data, x);
-			cell_data[4] = line->cells[x].size;
-			cell_data[5] = line->cells[x].width;
-			cell_data[6] = line->cells[x].flags;
-			cell_data[7] = 0;
-			restart_put16(cell_data + 8, line->cells[x].attr);
-			restart_put16(cell_data + 10, 0);
-			restart_put32(cell_data + 12,
-			    restart_s32_encode(line->cells[x].fg));
-			restart_put32(cell_data + 16,
-			    restart_s32_encode(line->cells[x].bg));
-			restart_put32(cell_data + 20,
-			    restart_s32_encode(line->cells[x].us));
-			restart_put32(cell_data + 24, line->cells[x].link);
-			memcpy(cell_data + 28, line->cells[x].data,
-			    line->cells[x].size);
-			if (restart_write_record(rw, &line_scope,
-			    RESTART_LINE_CELL, RESTART_RECORD_REQUIRED,
-			    cell_data,
-			    28 + line->cells[x].size, cause) != 0) {
-				free(cell_data);
-				return (-1);
-			}
-			free(cell_data);
-		}
-		if (restart_write_container_end(rw, &line_scope, cause) != 0)
-			return (-1);
+		return (restart_write_record(rw, parent, type,
+		    RESTART_RECORD_REQUIRED, packed->packed.data,
+		    packed->packed.size, cause));
 	}
-	return (restart_write_container_end(rw, &scope, cause));
+	if (!restart_grid_dimensions(gd->sx, gd->sy, gd->hsize, gd->hscrolled,
+	    &lines) || (gd->flags & ~GRID_HISTORY) != 0) {
+		restart_set_cause(cause, "invalid live grid dimensions");
+		return (-1);
+	}
+	row = malloc(RESTART_GRID_ROW + RESTART_MAX_DIMENSION * RESTART_GRID_EXT);
+	if (row == NULL) {
+		restart_set_cause(cause, "out of memory");
+		return (-1);
+	}
+	allocation = sizeof *gd + lines * sizeof *gd->linedata;
+	restart_put32(header, RESTART_GRID_VERSION);
+	restart_put32(header + 4, gd->sx);
+	restart_put32(header + 8, gd->sy);
+	restart_put32(header + 12, gd->hsize);
+	restart_put32(header + 16, gd->hlimit);
+	restart_put32(header + 20, gd->hscrolled);
+	restart_put32(header + 24, gd->flags);
+	restart_put32(header + 28, gd->scroll_added);
+	restart_put32(header + 32, gd->scroll_collected);
+	restart_put32(header + 36, gd->scroll_generation);
+	if (restart_write_record_begin(rw, parent, type, RESTART_RECORD_REQUIRED,
+	    &scope, cause) != 0 || restart_write_raw(rw, header, sizeof header,
+	    cause) != 0)
+		goto out;
+	for (y = 0; y < lines; y++) {
+		if (restart_grid_write_row(rw, &gd->linedata[y], links, &gw, row,
+		    &allocation, cause) != 0)
+			goto out;
+	}
+	rows_size = ibuf_size(rw->buf) - scope.payload_offset - sizeof header;
+	if (gw != NULL) {
+		for (i = 0; i < gw->count; i++) {
+			glyph = &gw->glyphs[i];
+			data[0] = glyph->size;
+			memcpy(data + 1, glyph->data, glyph->size);
+			if (restart_write_raw(rw, data, glyph->size + 1, cause) != 0)
+				goto out;
+		}
+		if (restart_size_add(allocation, gw->count * RESTART_GLYPH_ALLOCATION,
+		    &allocation) != 0) {
+			restart_set_cause(cause, "restart grid allocation overflow");
+			goto out;
+		}
+	}
+	if (restart_budget_charge(&rw->budget, allocation, cause) != 0 ||
+	    restart_budget_charge(&rw->budget,
+	    ibuf_size(rw->buf) - scope.payload_offset, cause) != 0)
+		goto out;
+	if (ibuf_set_n32(rw->buf, scope.payload_offset + 40, rows_size) != 0 ||
+	    ibuf_set_n32(rw->buf, scope.payload_offset + 44,
+	    gw == NULL ? 0 : gw->count) != 0) {
+		restart_set_cause(cause, "could not finish restart grid header");
+		goto out;
+	}
+	error = restart_write_record_end(rw, &scope, cause);
+out:
+	free(row);
+	restart_grid_glyph_writer_free(gw);
+	return (error);
 }
 
 /* Write the hyperlinks. */
@@ -1245,7 +1356,7 @@ restart_write_images(struct restart_writer *rw,
 static int
 restart_write_screen(struct restart_writer *rw,
     struct restart_write_scope *parent, const struct restart_screen *screen,
-    char **cause)
+    const struct screen *live, char **cause)
 {
 	struct restart_write_scope scope, saved;
 	u_char data[16];
@@ -1261,7 +1372,7 @@ restart_write_screen(struct restart_writer *rw,
 	if (restart_write_string_list(rw, &scope, RESTART_SCREEN_TITLE_STACK,
 	    &screen->titles, "saved pane title", cause) != 0 ||
 	    restart_write_grid(rw, &scope, RESTART_SCREEN_GRID, &screen->grid,
-	    cause) != 0)
+	    live == NULL ? NULL : live->grid, &screen->links, cause) != 0)
 		return (-1);
 	restart_put32(data, screen->cx);
 	restart_put32(data + 4, screen->cy);
@@ -1294,7 +1405,8 @@ restart_write_screen(struct restart_writer *rw,
 	    cause) != 0 || restart_write_container_end(rw, &saved, cause) != 0)
 		return (-1);
 	if (screen->have_saved_grid && restart_write_grid(rw, &scope,
-	    RESTART_SCREEN_SAVED_GRID, &screen->saved_grid, cause) != 0)
+	    RESTART_SCREEN_SAVED_GRID, &screen->saved_grid,
+	    live == NULL ? NULL : live->saved_grid, &screen->links, cause) != 0)
 		return (-1);
 	if (restart_write_blob(rw, &scope, RESTART_SCREEN_TABS,
 	    screen->tabs.data, screen->tabs.size, "tab stops", cause) != 0 ||
@@ -1393,6 +1505,10 @@ restart_write_parser(struct restart_writer *rw,
 	    restart_write_u32(rw, &scope, RESTART_PARSER_FLAGS,
 	    parser->flags, cause) != 0)
 		return (-1);
+	if (parser->pending.size != 0 && restart_write_stream(rw, &scope,
+	    RESTART_PARSER_PENDING, parser->pending.data, parser->pending.size,
+	    "pending sequence", cause) != 0)
+		return (-1);
 	return (restart_write_container_end(rw, &scope, cause));
 }
 
@@ -1426,11 +1542,12 @@ restart_write_palette(struct restart_writer *rw,
 /* Write the records of a terminal. */
 static int
 restart_terminal_write_payload(struct restart_writer *rw,
-    const struct restart_terminal *terminal, char **cause)
+    const struct restart_terminal *terminal, const struct screen *live,
+    char **cause)
 {
 	if (restart_write_palette(rw, &rw->top, &terminal->palette,
 	    cause) != 0 || restart_write_screen(rw, &rw->top,
-	    &terminal->screen, cause) != 0 || restart_write_parser(rw,
+	    &terminal->screen, live, cause) != 0 || restart_write_parser(rw,
 	    &rw->top, &terminal->parser, cause) != 0 ||
 	    restart_write_stream(rw, &rw->top, RESTART_TERMINAL_PTY_INPUT,
 	    terminal->pty_input.data, terminal->pty_input.size,
@@ -1443,10 +1560,11 @@ restart_terminal_write_payload(struct restart_writer *rw,
 	return (0);
 }
 
-/* Write a decoded terminal into a record. */
-int
-restart_terminal_write_decoded_nested(struct restart_writer *rw,
-    const struct restart_terminal *terminal, char **cause)
+/* Write a terminal with either a live grid or an owned packed payload. */
+static int
+restart_terminal_write(struct restart_writer *rw,
+    const struct restart_terminal *terminal, const struct screen *live,
+    char **cause)
 {
 	struct restart_write_scope parent = rw->top;
 	uint64_t parent_features = rw->features, nested_features;
@@ -1455,7 +1573,7 @@ restart_terminal_write_decoded_nested(struct restart_writer *rw,
 	rw->features = 0;
 	if (restart_write_envelope_begin(rw, RESTART_KIND_TERMINAL,
 	    cause) != 0 ||
-	    restart_terminal_write_payload(rw, terminal, cause) != 0 ||
+	    restart_terminal_write_payload(rw, terminal, live, cause) != 0 ||
 	    restart_write_envelope_end(rw, cause) != 0)
 		goto out;
 	error = 0;
@@ -1464,6 +1582,14 @@ out:
 	rw->top = parent;
 	rw->features = parent_features | nested_features;
 	return (error);
+}
+
+/* Write a decoded terminal into a record. */
+int
+restart_terminal_write_decoded_nested(struct restart_writer *rw,
+    const struct restart_terminal *terminal, char **cause)
+{
+	return (restart_terminal_write(rw, terminal, NULL, cause));
 }
 
 /* Write a pane's terminal into a record. */
@@ -1476,7 +1602,7 @@ restart_terminal_write_nested(struct restart_writer *rw,
 
 	if (restart_terminal_capture(wp, &terminal, &rw->budget, cause) != 0)
 		return (-1);
-	error = restart_terminal_write_decoded_nested(rw, terminal, cause);
+	error = restart_terminal_write(rw, terminal, &wp->base, cause);
 	restart_terminal_free(terminal);
 	return (error);
 }
@@ -1661,228 +1787,344 @@ invalid:
 	return (-1);
 }
 
-/* Read one cell of a line. */
+/* Read the boundaries of a packed grid before allocating anything. */
 static int
-restart_read_line_cell(struct restart_record *record, uint32_t expected,
-    struct restart_cell *cell, char **cause)
+restart_grid_open(struct restart_grid_view *view, const u_char *data, size_t size,
+    char **cause)
 {
-	struct restart_record nested;
-	uint32_t x;
-	size_t size = ibuf_size(&record->payload);
+	uint32_t rows_size;
 
-	if (size < 4) {
-		restart_set_cause(cause, "short restart line cell");
-		return (-1);
-	}
-	x = restart_get32(ibuf_data(&record->payload));
-	if (x != expected || ibuf_skip(&record->payload, 4) != 0) {
-		restart_set_cause(cause, "invalid restart cell index");
-		return (-1);
-	}
-	nested.type = 1;
-	nested.flags = record->flags;
-	nested.payload = record->payload;
-	return (restart_read_cell(&nested, cell, cause));
+	if (size < RESTART_GRID_HEADER ||
+	    restart_get32(data) != RESTART_GRID_VERSION)
+		goto invalid;
+	view->sx = restart_get32(data + 4);
+	view->sy = restart_get32(data + 8);
+	view->hsize = restart_get32(data + 12);
+	view->hlimit = restart_get32(data + 16);
+	view->hscrolled = restart_get32(data + 20);
+	view->flags = restart_get32(data + 24);
+	view->added = restart_get32(data + 28);
+	view->collected = restart_get32(data + 32);
+	view->generation = restart_get32(data + 36);
+	rows_size = restart_get32(data + 40);
+	view->glyph_count = restart_get32(data + 44);
+	if (!restart_grid_dimensions(view->sx, view->sy, view->hsize,
+	    view->hscrolled, &view->line_count) ||
+	    (view->flags & ~GRID_HISTORY) != 0 || view->hlimit > INT_MAX ||
+	    rows_size > size - RESTART_GRID_HEADER ||
+	    view->line_count > rows_size / RESTART_GRID_ROW ||
+	    view->glyph_count > RESTART_GLYPH_MAX ||
+	    view->glyph_count > (size - RESTART_GRID_HEADER - rows_size) / 5)
+		goto invalid;
+	view->rows = data + RESTART_GRID_HEADER;
+	view->glyphs = view->rows + rows_size;
+	view->end = data + size;
+	return (0);
+
+invalid:
+	restart_set_cause(cause, "invalid packed grid header");
+	return (-1);
 }
 
-/* Read a grid line. */
+/*
+ * Validate the variable-length dictionary on decode, without interning.
+ * When building a live grid, resolve it against tmux's table exactly once.
+ */
 static int
-restart_read_line(struct restart_record *record, uint32_t expected,
-    struct restart_line *line, struct restart_budget *budget, char **cause)
+restart_grid_read_glyphs(const struct restart_grid_view *view, u_char *sizes,
+    utf8_char *map, char **cause)
 {
-	struct restart_reader rr;
-	struct restart_record child;
-	struct restart_cell *new;
-	const u_char *data;
-	uint32_t seen = 0, index;
-	uint16_t declared_cellsize = 0;
-	int found;
+	const u_char *p = view->glyphs;
+	struct utf8_data ud = { .width = 1 };
+	u_int i, size;
 
-	memset(line, 0, sizeof *line);
-	if (restart_reader_open_container(record, &rr, budget, cause) != 0)
-		return (-1);
-	while ((found = restart_reader_next(&rr, &child, cause)) == 1) {
-		if (child.type < RESTART_LINE_INDEX ||
-		    child.type > RESTART_LINE_CELL) {
-			if (child.flags & RESTART_RECORD_REQUIRED)
-				goto unknown;
-			continue;
-		}
-		if (restart_record_required(&child, cause) != 0)
-			return (-1);
-		if (child.type == RESTART_LINE_CELL) {
-			if (line->cellsize == UINT16_MAX)
-				goto invalid;
-			new = restart_grow(budget, line->cells,
-			    line->cellsize, (size_t)line->cellsize + 1,
-			    sizeof *line->cells, cause);
-			if (new == NULL)
-				return (-1);
-			line->cells = new;
-			if (restart_read_line_cell(&child, line->cellsize,
-			    &line->cells[line->cellsize], cause) != 0)
-				return (-1);
-			line->cellsize++;
-			continue;
-		}
-		if (seen & (1U << (child.type - 1)))
+	for (i = 0; i < view->glyph_count; i++) {
+		if (p == view->end)
 			goto invalid;
-		seen |= 1U << (child.type - 1);
-		switch (child.type) {
-		case RESTART_LINE_INDEX:
-			if (restart_read_u32(&child, &index, cause) != 0 ||
-			    index != expected)
+		size = *p++;
+		if (size < 4 || size > 31 || size > UTF8_SIZE ||
+		    size > (size_t)(view->end - p))
+			goto invalid;
+		if (map == NULL) {
+			if (!restart_utf8_valid(p, size))
 				goto invalid;
-			break;
-		case RESTART_LINE_FLAGS:
-			if (restart_read_u16(&child, &line->flags,
-			    cause) != 0 ||
-			    (line->flags & ~RESTART_LINE_FLAG_MASK) != 0)
-				goto invalid;
-			break;
-		case RESTART_LINE_TIME:
-			if (restart_read_u32(&child, &line->time, cause) != 0)
+			sizes[i] = size;
+		} else {
+			ud.have = ud.size = size;
+			memcpy(ud.data, p, size);
+			if (utf8_from_data(&ud, &map[i]) != UTF8_DONE) {
+				restart_set_cause(cause, "restart UTF-8 table is full");
 				return (-1);
-			break;
-		case RESTART_LINE_OSC133:
-			if (ibuf_size(&child.payload) != 9)
-				goto invalid;
-			data = ibuf_data(&child.payload);
-			line->prompt_col = restart_get16(data);
-			line->command_col = restart_get16(data + 2);
-			line->output_start_col = restart_get16(data + 4);
-			line->output_end_col = restart_get16(data + 6);
-			line->exit_status = data[8];
-			ibuf_skip(&child.payload, 9);
-			break;
-		case RESTART_LINE_CELLUSED:
-			if (restart_read_u16(&child, &line->cellused,
-			    cause) != 0)
-				return (-1);
-			break;
-		case RESTART_LINE_CELLSIZE:
-			if (restart_read_u16(&child, &declared_cellsize,
-			    cause) != 0)
-				return (-1);
-			if (declared_cellsize > RESTART_MAX_DIMENSION)
-				goto invalid;
-			break;
-		default:
-			break;
+			}
+			map[i] &= RESTART_GLYPH_INDEX;
 		}
+		p += size;
 	}
-	if (found == -1 || restart_reader_finish_container(&rr, cause) != 0)
-		return (-1);
-	if ((seen & 0x3f) != 0x3f || line->cellsize != declared_cellsize ||
-	    line->cellused > line->cellsize)
+	if (p != view->end)
 		goto invalid;
 	return (0);
-unknown:
-	restart_set_cause(cause, "unknown required grid-line record");
-	return (-1);
+
 invalid:
-	restart_set_cause(cause, "invalid restart grid line");
+	restart_set_cause(cause, "invalid packed grid glyph table");
 	return (-1);
 }
 
-/* Read a grid. */
+/* Allocate a line once, with exactly as many extended slots as used. */
+static int
+restart_grid_alloc_line(struct grid_line *gl, u_int cells, u_int ext,
+    char **cause)
+{
+	if (cells != 0) {
+		gl->celldata = malloc(cells * sizeof *gl->celldata);
+		if (gl->celldata == NULL)
+			goto nomem;
+		gl->cellsize = cells;
+	}
+	if (ext != 0) {
+		gl->extddata = malloc(ext * sizeof *gl->extddata);
+		if (gl->extddata == NULL)
+			goto nomem;
+		gl->extdsize = ext;
+	}
+	return (0);
+
+nomem:
+	restart_set_cause(cause, "out of memory");
+	return (-1);
+}
+
+/* Walk the same row codes for validation and final flat-array construction. */
+static int
+restart_grid_read_rows(const struct restart_grid_view *view,
+    const struct restart_links *links, const u_char *sizes, const utf8_char *map,
+    struct grid *gd, size_t *allocation, char **cause)
+{
+	const u_char *p = view->rows, *end = view->glyphs;
+	struct grid_line *gl = NULL;
+	struct grid_cell_entry cell, *gce;
+	struct grid_extd_entry gee;
+	u_int y, x, j, cells, used, ext, n, flags, line_flags, count, size;
+	uint32_t index;
+	int repeat;
+
+	for (y = 0; y < view->line_count; y++) {
+		if (end - p < RESTART_GRID_ROW)
+			goto invalid;
+		used = restart_get16(p);
+		cells = restart_get16(p + 2);
+		ext = restart_get16(p + 4);
+		line_flags = restart_get16(p + 6);
+		if (used > cells || cells > RESTART_MAX_DIMENSION || ext > cells ||
+		    (line_flags & ~RESTART_GRID_LINE_FLAGS) != 0 ||
+		    (ext != 0 && !(line_flags & GRID_LINE_EXTENDED)))
+			goto invalid;
+		if (gd == NULL) {
+			if (restart_size_add(*allocation,
+			    cells * sizeof *gl->celldata + ext * sizeof *gl->extddata,
+			    allocation) != 0 || *allocation > RESTART_MAX_ALLOCATION) {
+				restart_set_cause(cause, "restart grid allocation limit exceeded");
+				return (-1);
+			}
+		} else {
+			gl = &gd->linedata[y];
+			if (restart_grid_alloc_line(gl, cells, ext, cause) != 0)
+				return (-1);
+			gl->cellused = used;
+			gl->flags = line_flags;
+			gl->time = restart_get32(p + 8);
+			gl->osc133_data.prompt_col = restart_get16(p + 12);
+			gl->osc133_data.cmd_col = restart_get16(p + 14);
+			gl->osc133_data.out_start_col = restart_get16(p + 16);
+			gl->osc133_data.out_end_col = restart_get16(p + 18);
+			gl->osc133_data.exit_status = p[20];
+		}
+		p += RESTART_GRID_ROW;
+		n = 0;
+		for (x = 0; x < cells; x += count) {
+			if (p == end)
+				goto invalid;
+			flags = *p;
+			if (flags & GRID_FLAG_EXTENDED) {
+				if (end - p < RESTART_GRID_EXT || n == ext ||
+				    flags != GRID_FLAG_EXTENDED)
+					goto invalid;
+				gee.flags = p[1];
+				gee.attr = restart_get16(p + 2);
+				gee.data = restart_get32(p + 4);
+				gee.fg = restart_s32_decode(restart_get32(p + 8));
+				gee.bg = restart_s32_decode(restart_get32(p + 12));
+				gee.us = restart_s32_decode(restart_get32(p + 16));
+				gee.link = restart_get32(p + 20);
+				if (gd == NULL && (
+				    (gee.flags & ~RESTART_GRID_EXT_FLAGS) != 0 ||
+				    (gee.attr & ~RESTART_ATTR_MASK) != 0 ||
+				    !restart_colour_valid(gee.fg) ||
+				    !restart_colour_valid(gee.bg) ||
+				    !restart_colour_valid(gee.us) ||
+				    !restart_grid_character_valid(gee.data, gee.flags) ||
+				    (gee.link != 0 && (!(line_flags & GRID_LINE_HYPERLINK) ||
+				    !restart_captured_link_exists(links, gee.link)))))
+					goto invalid;
+				size = RESTART_GLYPH_SIZE(gee.data);
+				if (!(gee.flags & GRID_FLAG_TAB) && size > 3) {
+					index = gee.data & RESTART_GLYPH_INDEX;
+					if (index >= view->glyph_count)
+						goto invalid;
+					if (gd == NULL && sizes[index] != size)
+						goto invalid;
+					if (gd != NULL)
+						gee.data = (gee.data & ~RESTART_GLYPH_INDEX) | map[index];
+				}
+				if (gl != NULL) {
+					gce = &gl->celldata[x];
+					gce->flags = GRID_FLAG_EXTENDED | gee.flags;
+					gce->offset = n;
+					gl->extddata[n] = gee;
+				}
+				n++;
+				count = 1;
+				p += RESTART_GRID_EXT;
+				continue;
+			}
+			if (end - p < 4 ||
+			    (flags & ~(RESTART_GRID_SIMPLE_FLAGS|RESTART_GRID_RUN|
+			    RESTART_GRID_REPEAT)) != 0 ||
+			    (flags & (GRID_FLAG_PADDING|GRID_FLAG_CLEARED)) ==
+			    (GRID_FLAG_PADDING|GRID_FLAG_CLEARED))
+				goto invalid;
+			cell.flags = flags & RESTART_GRID_SIMPLE_FLAGS;
+			cell.data.attr = p[1];
+			cell.data.fg = p[2];
+			cell.data.bg = p[3];
+			p += 4;
+			count = 1;
+			repeat = (flags & RESTART_GRID_REPEAT) != 0;
+			if (flags & RESTART_GRID_RUN) {
+				if (end - p < 2)
+					goto invalid;
+				count = restart_get16(p);
+				p += 2;
+				if (count < 2 || count > cells - x)
+					goto invalid;
+			} else if (repeat)
+				goto invalid;
+			size = repeat ? 1 : count;
+			if ((size_t)(end - p) < size)
+				goto invalid;
+			if (gl != NULL) {
+				gce = &gl->celldata[x];
+				for (j = 0; j < count; j++) {
+					cell.data.data = p[repeat ? 0 : j];
+					gce[j] = cell;
+				}
+			}
+			p += size;
+		}
+		if (n != ext)
+			goto invalid;
+	}
+	if (p != end)
+		goto invalid;
+	return (0);
+
+invalid:
+	restart_set_cause(cause, "invalid packed grid row %u", y);
+	return (-1);
+}
+
+/* Validate and retain an owned payload; the caller can unmap the input. */
 static int
 restart_read_grid(struct restart_record *record, struct restart_grid *grid,
+    const struct restart_links *links, struct restart_budget *budget,
+    char **cause)
+{
+	struct restart_grid_view view;
+	const u_char *data = ibuf_data(&record->payload);
+	size_t size = ibuf_size(&record->payload), allocation;
+	u_char *sizes = NULL;
+	int error = -1;
+
+	if (restart_grid_open(&view, data, size, cause) != 0)
+		return (-1);
+	if (view.glyph_count != 0) {
+		sizes = malloc(view.glyph_count);
+		if (sizes == NULL) {
+			restart_set_cause(cause, "out of memory");
+			return (-1);
+		}
+	}
+	allocation = sizeof(struct grid) + view.line_count * sizeof(struct grid_line);
+	if (restart_grid_read_glyphs(&view, sizes, NULL, cause) != 0 ||
+	    restart_grid_read_rows(&view, links, sizes, NULL, NULL, &allocation,
+	    cause) != 0)
+		goto out;
+	if (restart_size_add(allocation, (size_t)view.glyph_count *
+	    RESTART_GLYPH_ALLOCATION, &allocation) != 0) {
+		restart_set_cause(cause, "restart grid allocation overflow");
+		goto out;
+	}
+	if (restart_budget_charge(budget, allocation, cause) != 0 ||
+	    restart_capture_bytes(data, size, &grid->packed, budget, cause) != 0)
+		goto out;
+	grid->allocation = allocation;
+	grid->sx = view.sx;
+	grid->sy = view.sy;
+	error = 0;
+out:
+	free(sizes);
+	return (error);
+}
+
+/* Construct a detached runtime grid from a previously validated payload. */
+int
+restart_grid_build(const struct restart_grid *in, struct grid **out,
     struct restart_budget *budget, char **cause)
 {
-	struct restart_reader rr;
-	struct restart_record child;
-	struct restart_line *new;
-	const u_char *data;
-	uint32_t seen = 0, expected_lines;
-	size_t line_count;
-	int found;
+	struct restart_grid_view view;
+	struct grid *gd;
+	utf8_char *map = NULL;
+	int error = -1;
 
-	memset(grid, 0, sizeof *grid);
-	if (restart_reader_open_container(record, &rr, budget, cause) != 0)
+	*out = NULL;
+	if (restart_grid_open(&view, in->packed.data, in->packed.size, cause) != 0 ||
+	    restart_budget_charge(budget, in->allocation, cause) != 0)
 		return (-1);
-	while ((found = restart_reader_next(&rr, &child, cause)) == 1) {
-		if (child.type < RESTART_GRID_DIMENSIONS ||
-		    child.type > RESTART_GRID_LINE) {
-			if (child.flags & RESTART_RECORD_REQUIRED)
-				goto unknown;
-			continue;
-		}
-		if (restart_record_required(&child, cause) != 0)
-			return (-1);
-		if (child.type == RESTART_GRID_LINE) {
-			new = restart_grow(budget, grid->lines,
-			    grid->line_count, grid->line_count + 1,
-			    sizeof *grid->lines, cause);
-			if (new == NULL)
-				return (-1);
-			grid->lines = new;
-			memset(&grid->lines[grid->line_count], 0,
-			    sizeof *grid->lines);
-			grid->line_count++;
-			if (restart_read_line(&child, grid->line_count - 1,
-			    &grid->lines[grid->line_count - 1], budget,
-			    cause) != 0)
-				return (-1);
-			continue;
-		}
-		if (seen & (1U << (child.type - 1)))
-			goto invalid;
-		seen |= 1U << (child.type - 1);
-		switch (child.type) {
-		case RESTART_GRID_DIMENSIONS:
-			if (ibuf_size(&child.payload) != 20)
-				goto invalid;
-			data = ibuf_data(&child.payload);
-			grid->sx = restart_get32(data);
-			grid->sy = restart_get32(data + 4);
-			grid->hsize = restart_get32(data + 8);
-			grid->hlimit = restart_get32(data + 12);
-			grid->hscrolled = restart_get32(data + 16);
-			ibuf_skip(&child.payload, 20);
-			break;
-		case RESTART_GRID_FLAGS:
-			if (restart_read_u32(&child, &grid->flags,
-			    cause) != 0 ||
-			    (grid->flags & ~1U) != 0)
-				goto invalid;
-			break;
-		case RESTART_GRID_COUNTERS:
-			if (ibuf_size(&child.payload) != 12)
-				goto invalid;
-			data = ibuf_data(&child.payload);
-			grid->scroll_added = restart_get32(data);
-			grid->scroll_collected = restart_get32(data + 4);
-			grid->scroll_generation = restart_get32(data + 8);
-			ibuf_skip(&child.payload, 12);
-			break;
-		default:
-			break;
-		}
-	}
-	if (found == -1 || restart_reader_finish_container(&rr, cause) != 0)
+	gd = calloc(1, sizeof *gd);
+	if (gd == NULL) {
+		restart_set_cause(cause, "out of memory");
 		return (-1);
-	if (seen != 7 || grid->sx < 1 || grid->sx > RESTART_MAX_DIMENSION ||
-	    grid->sy < 1 || grid->sy > RESTART_MAX_DIMENSION ||
-	    grid->hscrolled > grid->hsize ||
-	    restart_size_add(grid->hsize, grid->sy, &line_count) != 0 ||
-	    line_count > RESTART_MAX_RECORDS) {
-		goto invalid;
 	}
-	expected_lines = line_count;
-	if (grid->line_count != expected_lines)
-		goto invalid;
-	for (line_count = 0; line_count < grid->line_count; line_count++) {
-		if (grid->lines[line_count].cellsize > grid->sx)
-			goto invalid;
+	gd->linedata = calloc(view.line_count, sizeof *gd->linedata);
+	if (gd->linedata == NULL) {
+		restart_set_cause(cause, "out of memory");
+		goto out;
 	}
-	return (0);
-unknown:
-	restart_set_cause(cause, "unknown required grid record");
-	return (-1);
-invalid:
-	restart_set_cause(cause, "invalid restart grid");
-	return (-1);
+	gd->sx = view.sx;
+	gd->sy = view.sy;
+	gd->hsize = view.hsize;
+	gd->hlimit = view.hlimit;
+	gd->hscrolled = view.hscrolled;
+	gd->flags = view.flags;
+	gd->scroll_added = view.added;
+	gd->scroll_collected = view.collected;
+	gd->scroll_generation = view.generation;
+	if (view.glyph_count != 0) {
+		map = reallocarray(NULL, view.glyph_count, sizeof *map);
+		if (map == NULL) {
+			restart_set_cause(cause, "out of memory");
+			goto out;
+		}
+	}
+	if (restart_grid_read_glyphs(&view, NULL, map, cause) != 0 ||
+	    restart_grid_read_rows(&view, NULL, NULL, map, gd, NULL, cause) != 0)
+		goto out;
+	*out = gd;
+	error = 0;
+out:
+	if (error != 0)
+		grid_destroy(gd);
+	free(map);
+	return (error);
 }
 
 /* Compare hyperlinks by number. */
@@ -2234,32 +2476,13 @@ restart_links_have(const struct restart_links *links, uint32_t inner)
 	    restart_link_compare) != NULL);
 }
 
-/* Check every cell link has a hyperlink behind it. */
-static int
-restart_grid_links_valid(const struct restart_grid *grid,
-    const struct restart_links *links)
-{
-	size_t y;
-	u_int x;
-
-	for (y = 0; y < grid->line_count; y++) {
-		for (x = 0; x < grid->lines[y].cellsize; x++) {
-			if (grid->lines[y].cells[x].link != 0 &&
-			    !restart_links_have(links,
-			    grid->lines[y].cells[x].link))
-				return (0);
-		}
-	}
-	return (1);
-}
-
 /* Read a screen. */
 static int
 restart_read_screen(struct restart_record *record,
     struct restart_screen *screen, struct restart_budget *budget, char **cause)
 {
 	struct restart_reader rr;
-	struct restart_record child;
+	struct restart_record child, grid = { 0 }, saved_grid = { 0 };
 	const u_char *data;
 	uint32_t seen = 0;
 	size_t tabs;
@@ -2297,9 +2520,7 @@ restart_read_screen(struct restart_record *record,
 				goto invalid;
 			break;
 		case RESTART_SCREEN_GRID:
-			if (restart_read_grid(&child, &screen->grid, budget,
-			    cause) != 0)
-				return (-1);
+			grid = child;
 			break;
 		case RESTART_SCREEN_CURSOR:
 			if (ibuf_size(&child.payload) != 13)
@@ -2344,9 +2565,7 @@ restart_read_screen(struct restart_record *record,
 			break;
 		case RESTART_SCREEN_SAVED_GRID:
 			screen->have_saved_grid = 1;
-			if (restart_read_grid(&child, &screen->saved_grid,
-			    budget, cause) != 0)
-				return (-1);
+			saved_grid = child;
 			break;
 		case RESTART_SCREEN_TABS:
 			if (restart_read_blob(&child, &screen->tabs,
@@ -2395,6 +2614,11 @@ restart_read_screen(struct restart_record *record,
 		restart_set_cause(cause, "missing restart screen record");
 		return (-1);
 	}
+	/* Grid records can precede the hyperlink table. */
+	if (restart_read_grid(&grid, &screen->grid, &screen->links, budget,
+	    cause) != 0 || (screen->have_saved_grid && restart_read_grid(
+	    &saved_grid, &screen->saved_grid, &screen->links, budget, cause) != 0))
+		return (-1);
 	if (screen->cstyle > 3 || screen->default_cstyle > 3 ||
 	    !restart_colour_valid(screen->ccolour) ||
 	    !restart_colour_valid(screen->default_ccolour) ||
@@ -2410,15 +2634,9 @@ restart_read_screen(struct restart_record *record,
 	if ((screen->saved.cx == UINT32_MAX) !=
 	    (screen->saved.cy == UINT32_MAX) ||
 	    (screen->saved.cx != UINT32_MAX &&
-	    (screen->saved.cx > screen->grid.sx ||
-	    screen->saved.cy >= screen->grid.sy))) {
+	    (screen->saved.cx > RESTART_MAX_DIMENSION ||
+	    screen->saved.cy >= RESTART_MAX_DIMENSION))) {
 		restart_set_cause(cause, "invalid restart saved cursor");
-		return (-1);
-	}
-	if (screen->have_saved_grid &&
-	    (screen->saved_grid.sx != screen->grid.sx ||
-	    screen->saved_grid.sy != screen->grid.sy)) {
-		restart_set_cause(cause, "restart saved grid size mismatch");
 		return (-1);
 	}
 #ifdef ENABLE_SIXEL
@@ -2436,11 +2654,8 @@ restart_read_screen(struct restart_record *record,
 		restart_set_cause(cause, "invalid restart tab padding");
 		return (-1);
 	}
-	if (!restart_grid_links_valid(&screen->grid, &screen->links) ||
-	    (screen->have_saved_grid &&
-	    !restart_grid_links_valid(&screen->saved_grid, &screen->links)) ||
-	    (screen->saved.cell.link != 0 &&
-	    !restart_links_have(&screen->links, screen->saved.cell.link))) {
+	if (screen->saved.cell.link != 0 &&
+	    !restart_links_have(&screen->links, screen->saved.cell.link)) {
 		restart_set_cause(cause, "dangling restart hyperlink");
 		return (-1);
 	}
@@ -2600,7 +2815,7 @@ restart_read_parser(struct restart_record *record,
 		return (-1);
 	while ((found = restart_reader_next(&rr, &child, cause)) == 1) {
 		if (child.type < RESTART_PARSER_STATE ||
-		    child.type > RESTART_PARSER_FLAGS) {
+		    child.type > RESTART_PARSER_PENDING) {
 			if (child.flags & RESTART_RECORD_REQUIRED)
 				goto unknown;
 			continue;
@@ -2674,6 +2889,11 @@ restart_read_parser(struct restart_record *record,
 			    cause) != 0)
 				return (-1);
 			break;
+		case RESTART_PARSER_PENDING:
+			if (restart_read_stream(&child, &parser->pending, budget,
+			    cause) != 0)
+				return (-1);
+			break;
 		case RESTART_PARSER_FLAGS:
 			if (restart_read_u32(&child, &parser->flags,
 			    cause) != 0)
@@ -2683,7 +2903,7 @@ restart_read_parser(struct restart_record *record,
 	}
 	if (found == -1 || restart_reader_finish_container(&rr, cause) != 0)
 		return (-1);
-	if (seen != 0x1fffU || !restart_parser_state_valid(parser->state) ||
+	if ((seen & 0x1fffU) != 0x1fffU || !restart_parser_state_valid(parser->state) ||
 	    (parser->old_mode & ~RESTART_MODE_MASK) != 0 ||
 	    parser->input.size > RESTART_MAX_FIELD ||
 	    parser->input_end > 1 || (parser->flags & ~3U) != 0 ||
@@ -2783,8 +3003,9 @@ restart_terminal_read_nested(struct restart_reader *rr,
 		restart_set_cause(cause, "missing terminal record");
 		goto fail;
 	}
-	if (terminal->parser.old_cx > terminal->screen.grid.sx ||
-	    terminal->parser.old_cy >= terminal->screen.grid.sy) {
+	/* DECSC can predate a pane resize; DECRC clamps to the live grid. */
+	if (terminal->parser.old_cx > RESTART_MAX_DIMENSION ||
+	    terminal->parser.old_cy >= RESTART_MAX_DIMENSION) {
 		restart_set_cause(cause, "invalid parser cursor");
 		goto fail;
 	}
@@ -2793,6 +3014,7 @@ restart_terminal_read_nested(struct restart_reader *rr,
 	    terminal->screen.saved_images.count != 0)
 		terminal->features |= RESTART_FEATURE_SIXEL;
 #endif
+	terminal->features |= RESTART_FEATURE_PACKED_GRID;
 	rr->observed_features |= terminal->features;
 	*out = terminal;
 	return (0);

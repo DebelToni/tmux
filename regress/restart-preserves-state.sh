@@ -1,5 +1,7 @@
 #!/bin/sh
 
+[ "$(uname -s)" = Linux ] || exit 0
+
 PATH=/bin:/usr/bin
 TERM=screen
 LC_ALL=C.UTF-8
@@ -125,7 +127,7 @@ done
 $TMUX send-keys -t one:second.0 'second window content' Enter
 sleep 2
 
-# An assertion about releasing clients is vacuous if none ever attached.
+# Rehearsal must not detach the client. A real switch requires prior detach.
 [ "$($TMUX list-clients -F '#{client_tty}' | wc -l)" -eq 1 ] ||
 	fail "fixture did not attach a client"
 
@@ -142,16 +144,14 @@ for d in sessions windows panes options window-options environment buffers \
 	[ -s "$BEFORE/$d" ] || fail "fixture captured no $d to compare"
 done
 
+$TMUX restart-server -n || fail "attached rehearsal failed"
+$TMUX restart-server 2>/dev/null && fail "silently evicted an attached user"
+$TMUX detach-client -s one || exit 1
+wait
 $TMUX restart-server || fail "restart-server failed"
 wait_for_server || fail "no server after the restart"
 
 snapshot "$AFTER"
-
-# This is the only observable that shows a restart happened. The process id is
-# unchanged because the replacement keeps the process, and start_time is
-# restored from the encoded state, so neither can signal anything. Releasing
-# the clients is reachable only through the commit path, which runs after the
-# state has been encoded and verified.
 [ -s "$BEFORE/clients" ] || fail "no client was attached before the restart"
 [ -s "$AFTER/clients" ] && fail "clients were not released by the restart"
 
@@ -179,9 +179,7 @@ while read -r p; do
 	kill -0 "$p" 2>/dev/null || fail "pane process $p is gone"
 done <"$TMPDIR/pids-before"
 
-# A bare program name in argv[0] survives the first restart and fails the
-# second, because the first replacement is executed by path and the second by
-# whatever name the first was handed.
+# The replacement can itself be upgraded.
 $TMUX restart-server || fail "the second restart-server failed"
 wait_for_server || fail "no server after the second restart"
 

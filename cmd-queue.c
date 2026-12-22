@@ -363,15 +363,10 @@ void
 cmdq_insert_hook(__unused struct session *s, struct cmdq_item *item,
     struct cmd_find_state *current, const char *fmt, ...)
 {
-	struct cmd			*cmd = item->cmd;
-	struct args			*args = cmd_get_args(cmd);
-	struct args_entry		*ae;
-	struct args_value		*av;
+	struct args			*args = cmd_get_args(item->cmd);
 	struct event_payload		*ep;
 	va_list				 ap;
-	char				*name, tmp[32], flag, *arguments;
-	u_int				 i;
-	const char			*value;
+	char				*name;
 
 	if (item->state->flags & CMDQ_STATE_NOHOOKS)
 		return;
@@ -385,35 +380,7 @@ cmdq_insert_hook(__unused struct session *s, struct cmdq_item *item,
 		event_payload_set_target(ep, current);
 	event_payload_set_pointer(ep, "_cmdq_item", item, NULL, NULL);
 
-	arguments = args_print(args);
-	event_payload_set_string(ep, "arguments", "%s", arguments);
-	free(arguments);
-
-	for (i = 0; i < args_count(args); i++) {
-		xsnprintf(tmp, sizeof tmp, "argument_%u", i);
-		event_payload_set_string(ep, tmp, "%s", args_string(args, i));
-	}
-	flag = args_first(args, &ae);
-	while (flag != 0) {
-		value = args_get(args, flag);
-		xsnprintf(tmp, sizeof tmp, "flag_%c", flag);
-		if (value == NULL)
-			event_payload_set_string(ep, tmp, "1");
-		else
-			event_payload_set_string(ep, tmp, "%s", value);
-
-		i = 0;
-		av = args_first_value(args, flag);
-		while (av != NULL) {
-			xsnprintf(tmp, sizeof tmp, "flag_%c_%u", flag, i);
-			event_payload_set_string(ep, tmp, "%s", av->string);
-			i++;
-			av = args_next_value(av);
-		}
-
-		flag = args_next(&ae);
-	}
-
+	event_payload_set_args(ep, args);
 	events_fire(name, ep);
 	free(name);
 }
@@ -819,6 +786,20 @@ cmdq_next(struct client *c)
 waiting:
 	log_debug("%s %s: exit (wait)", __func__, name);
 	return (items);
+}
+
+/* Only the requesting command and its completion callback may be lost. */
+int
+cmdq_restart_ready(struct cmdq_item *item)
+{
+	struct cmdq_item *next = TAILQ_NEXT(item, entry);
+
+	return (item->client != NULL && item->queue == cmdq_get(item->client) &&
+	    TAILQ_FIRST(&item->queue->list) == item &&
+	    TAILQ_EMPTY(&cmdq_get(NULL)->list) && item->cmdlist != NULL &&
+	    cmd_list_first(item->cmdlist) == item->cmd &&
+	    cmd_list_next(item->cmd) == NULL && next != NULL &&
+	    next->type == CMDQ_CALLBACK && TAILQ_NEXT(next, entry) == NULL);
 }
 
 /* Get running item if any. */

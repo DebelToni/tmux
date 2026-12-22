@@ -55,6 +55,7 @@ RB_HEAD(event_payload_tree, event_payload_item);
 struct event_payload {
 	struct event_payload_tree	 items;
 	struct cmd_find_state		 target;
+	struct args			*args;
 };
 
 static int
@@ -66,12 +67,63 @@ event_payload_cmp(struct event_payload_item *epi1,
 RB_GENERATE_STATIC(event_payload_tree, event_payload_item, entry,
     event_payload_cmp);
 
+/* Borrow command arguments until synchronous event dispatch completes. */
+void
+event_payload_set_args(struct event_payload *ep, struct args *args)
+{
+	ep->args = args;
+}
+
+/* Build the command argument fields on first use. */
+static void
+event_payload_add_args(struct event_payload *ep)
+{
+	struct args		*args = ep->args;
+	struct args_entry	*ae;
+	struct args_value	*av;
+	char			 tmp[32], flag, *arguments;
+	u_int			 i;
+	const char		*value;
+
+	if (args == NULL)
+		return;
+	ep->args = NULL;
+
+	arguments = args_print(args);
+	event_payload_set_string(ep, "arguments", "%s", arguments);
+	free(arguments);
+
+	for (i = 0; i < args_count(args); i++) {
+		xsnprintf(tmp, sizeof tmp, "argument_%u", i);
+		event_payload_set_string(ep, tmp, "%s", args_string(args, i));
+	}
+	flag = args_first(args, &ae);
+	while (flag != 0) {
+		value = args_get(args, flag);
+		xsnprintf(tmp, sizeof tmp, "flag_%c", flag);
+		event_payload_set_string(ep, tmp, "%s", value != NULL ? value : "1");
+
+		i = 0;
+		av = args_first_value(args, flag);
+		while (av != NULL) {
+			xsnprintf(tmp, sizeof tmp, "flag_%c_%u", flag, i);
+			event_payload_set_string(ep, tmp, "%s", av->string);
+			i++;
+			av = args_next_value(av);
+		}
+
+		flag = args_next(&ae);
+	}
+}
+
 /* Find an item. */
 static struct event_payload_item *
 event_payload_find(struct event_payload *ep, const char *name)
 {
 	struct event_payload_item	find = { .name = (char *)name };
 
+	if (ep->args != NULL && *name != '_')
+		event_payload_add_args(ep);
 	return (RB_FIND(event_payload_tree, &ep->items, &find));
 }
 
@@ -492,7 +544,8 @@ event_payload_add_formats(struct event_payload *ep, struct format_tree *ft,
 	if (prefix == NULL)
 		prefix = "";
 
-	RB_FOREACH(epi, event_payload_tree, &ep->items) {
+	for (epi = event_payload_first(ep); epi != NULL;
+	    epi = event_payload_next(epi)) {
 		key = epi->name;
 		if (*key == '_')
 			continue;
@@ -519,6 +572,7 @@ event_payload_add_formats(struct event_payload *ep, struct format_tree *ft,
 struct event_payload_item *
 event_payload_first(struct event_payload *ep)
 {
+	event_payload_add_args(ep);
 	return (RB_MIN(event_payload_tree, &ep->items));
 }
 
@@ -560,7 +614,8 @@ event_payload_log(struct event_payload *ep, const char *fmt, ...)
 	if (evb == NULL)
 		fatalx("out of memory");
 	if (ep != NULL) {
-		RB_FOREACH(epi, event_payload_tree, &ep->items) {
+		for (epi = event_payload_first(ep); epi != NULL;
+		    epi = event_payload_next(epi)) {
 			if (EVBUFFER_LENGTH(evb) != 0)
 				evbuffer_add_printf(evb, ", ");
 			evbuffer_add_printf(evb, "%s=", epi->name);

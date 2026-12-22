@@ -35,7 +35,8 @@ enum restart_server_record {
 	RESTART_SERVER_WINDOWS,
 	RESTART_SERVER_PANES,
 	RESTART_SERVER_DESCRIPTOR_KEYS,
-	RESTART_SERVER_BUFFERS
+	RESTART_SERVER_BUFFERS,
+	RESTART_SERVER_KEY_TABLES
 };
 
 enum restart_buffer_record {
@@ -68,13 +69,16 @@ enum restart_option_entry_record {
 	RESTART_OPTION_ARRAY,
 	RESTART_OPTION_STRING_VALUE,
 	RESTART_OPTION_NUMBER_VALUE,
-	RESTART_OPTION_ITEMS
+	RESTART_OPTION_ITEMS,
+	RESTART_OPTION_COMMAND_VALUE,
+	RESTART_OPTION_HOOK_EVENT
 };
 
 enum restart_option_item_record {
 	RESTART_ITEM_KEY = 1,
 	RESTART_ITEM_STRING_VALUE,
-	RESTART_ITEM_NUMBER_VALUE
+	RESTART_ITEM_NUMBER_VALUE,
+	RESTART_ITEM_COMMAND_VALUE
 };
 
 enum restart_option_type {
@@ -194,8 +198,8 @@ enum restart_lifecycle {
 	RESTART_LIFECYCLE_DEAD_UNKNOWN,
 	RESTART_LIFECYCLE_DRAINING_KNOWN,
 	RESTART_LIFECYCLE_DRAINING_UNKNOWN,
-	RESTART_LIFECYCLE_EXITED_UNKNOWN,
-	RESTART_LIFECYCLE_INACTIVE
+	/* Wire value 7 (exited without a master or status) is unsupported. */
+	RESTART_LIFECYCLE_INACTIVE = 8
 };
 
 enum restart_dead_kind {
@@ -264,18 +268,23 @@ struct restart_environment {
 	struct restart_environment_entry *entries;
 };
 
-struct restart_option_item {
-	char		*key;
+struct restart_option_value {
 	char		*string;
 	int64_t		 number;
+	struct cmd_list	*cmdlist;
+};
+
+struct restart_option_item {
+	char		*key;
+	struct restart_option_value value;
 };
 
 struct restart_option {
 	char		*name;
 	uint8_t		 type;
 	uint8_t		 is_array;
-	char		*string;
-	int64_t		 number;
+	uint8_t		 hook_event;
+	struct restart_option_value value;
 	size_t		 item_count;
 	struct restart_option_item *items;
 };
@@ -430,6 +439,7 @@ struct restart_state {
 	struct restart_options global_options;
 	struct restart_options global_session_options;
 	struct restart_options global_window_options;
+	struct key_tables *key_tables;
 	size_t		 group_count;
 	struct restart_group *groups;
 	size_t		 session_count;

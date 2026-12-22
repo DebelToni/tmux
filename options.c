@@ -25,6 +25,7 @@
 #include <string.h>
 
 #include "tmux.h"
+#include "restart-options.h"
 
 /*
  * Option handling; each option has a name, type and value and is stored in
@@ -547,6 +548,44 @@ options_array_getv(struct options_entry *o, const char *fmt, ...)
 	ov = options_array_get(o, key);
 	free(key);
 	return (ov);
+}
+
+/* Check a decoded key before using the option array comparator. */
+int
+options_restart_array_key_valid(const char *key)
+{
+	return (options_array_key_to_number(key, NULL) >= 0);
+}
+
+/* The array takes its own reference to the already parsed command list. */
+int
+options_restart_array_set_command(struct options_entry *o, const char *key,
+    struct cmd_list *cmdlist, char **cause)
+{
+	struct options_array_item	*a;
+	char				*new_key;
+
+	if (!OPTIONS_IS_ARRAY(o) || !OPTIONS_IS_COMMAND(o) || cmdlist == NULL) {
+		if (cause != NULL)
+			xasprintf(cause, "invalid command array value for %s", o->name);
+		return (-1);
+	}
+	new_key = options_array_correct_key(key);
+	if (new_key == NULL) {
+		if (cause != NULL)
+			xasprintf(cause, "bad array key: %s", key);
+		return (-1);
+	}
+
+	cmdlist->references++;
+	a = options_array_item(o, new_key);
+	if (a == NULL)
+		a = options_array_new(o, new_key);
+	else
+		options_value_free(o, &a->value);
+	a->value.cmdlist = cmdlist;
+	free(new_key);
+	return (0);
 }
 
 int

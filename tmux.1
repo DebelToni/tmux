@@ -1592,30 +1592,33 @@ option.
 .D1 Pq alias: Ic rename
 Rename the session to
 .Ar new\-name .
-.It Ic restart\-server
-Replace the
-.Nm
-server with a new copy of its own image, keeping the sessions, windows and
-panes.
-The programs running in the panes are not restarted and keep their process
-identifiers.
-Clients are detached and must attach again.
+.It Xo Ic restart\-server
+.Op Fl n
+.Op Fl b Ar binary
+.Xc
+On Linux, replace a server running this fork in place, keeping its PID,
+listening socket, sessions, windows, pane processes and terminal history.
+The default executable is the current image.
+.Fl b
+selects a trusted replacement by absolute path.
+Both images must implement compatible restart protocols.
 .Pp
-The new image is first run to check that it can read the server's state.
-If it cannot,
-.Ic restart\-server
-fails and the server is left unchanged.
-If the check passes but the new image then cannot be started, the server keeps
-running with the same sessions, windows and panes.
+Run as the server owner in a separate, standalone command.
+Detach all clients first, including control mode clients.
+With
+.Fl n ,
+rehearse a full restore without replacing the server; clients may remain
+attached during rehearsal.
+Both operations pause server I/O during the snapshot and reconstruction.
+Programs may block on terminal output until the server resumes.
 .Pp
-Some state is discarded:
-.Ic pipe\-pane
-output stops,
-panes in copy mode return to their normal view and forget any search,
-and prompts inside panes are cancelled.
-.Pp
-Options keep the values they had, including those never set explicitly, so a
-default changed by a newer version does not take effect after a restart.
+The command refuses active jobs, pipes, waits, monitor hooks, custom server
+access lists and some transient states including pending pane resizes.
+Retry only after resolving the reported condition.
+Copy mode, searches and other transient views are discarded on replacement.
+Runtime options, ordinary hooks and key tables are restored without
+sourcing configuration files again.
+The in-memory checkpoint is temporary and is not a backup.
 .It Xo Ic server\-access
 .Op Fl adglrw
 .Op Ar user | group
@@ -3015,7 +3018,7 @@ The following keys may be used in tree mode:
 .It Li "Down" Ta "Select next item"
 .It Li "S\-Up" Ta "Swap the current window with the previous one"
 .It Li "S\-Down" Ta "Swap the current window with the next one"
-.It Li "+" Ta "Expand selected item"
+.It Li "Right, l or +" Ta "Expand selected item"
 .It Li "\-" Ta "Collapse selected item"
 .It Li "M\-+" Ta "Expand all items"
 .It Li "M\-\-" Ta "Collapse all items"
@@ -3042,6 +3045,10 @@ The following keys may be used in tree mode:
 .It Li "F1 or C\-h" Ta "Display help"
 .It Li "q" Ta "Exit mode"
 .El
+.Pp
+When a session is expanded and its children would extend below the list,
+the list scrolls to show the session and as many children as fit.
+It keeps one preceding row if there is room for the whole expanded session.
 .Pp
 After a session, window or pane is chosen, the first instance of
 .Ql %%

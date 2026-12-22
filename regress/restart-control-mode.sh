@@ -1,5 +1,7 @@
 #!/bin/sh
 
+[ "$(uname -s)" = Linux ] || exit 0
+
 PATH=/bin:/usr/bin
 TERM=screen
 LC_ALL=C.UTF-8
@@ -29,8 +31,7 @@ bad=0
 
 $TMUX -f/dev/null new-session -d -s control -x80 -y24 'cat' || exit 1
 
-# A control mode client has no terminal, so it reaches none of the pty paths
-# that release an attached client and has to be let go some other way.
+# A control client counts even though it has no terminal.
 FIFO="$TMPDIR/fifo"
 mkfifo "$FIFO" || exit 1
 $TMUX -C attach -t control <"$FIFO" >"$TMPDIR/control" 2>&1 &
@@ -48,7 +49,11 @@ done
 
 before=$($TMUX list-panes -a -F '#{pane_id} #{pane_pid}')
 
-$TMUX restart-server || fail "restart-server failed"
+$TMUX restart-server -n || fail "rehearsal failed"
+$TMUX restart-server 2>/dev/null && fail "evicted control client"
+[ "$($TMUX list-clients -F '#{client_pid}')" = "$client" ] ||
+	fail "rehearsal disrupted control client"
+$TMUX detach-client -s control || exit 1
 
 i=0
 while ! $TMUX display-message -p '#{pid}' >/dev/null 2>&1; do
@@ -79,6 +84,7 @@ else
 	wait "$client" 2>/dev/null
 fi
 exec 9>&-
+$TMUX restart-server || fail "restart-server failed"
 
 after=$($TMUX list-panes -a -F '#{pane_id} #{pane_pid}')
 [ "$before" = "$after" ] ||

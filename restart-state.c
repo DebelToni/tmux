@@ -27,6 +27,8 @@
 #include <termios.h>
 
 #include "tmux.h"
+#include "restart-keys.h"
+#include "restart-options.h"
 #include "restart-state-private.h"
 
 static u_int	restart_flags_mask(const struct restart_flag_map *, u_int);
@@ -957,6 +959,14 @@ restart_environment_free(struct restart_environment *environment)
 }
 
 static void
+restart_option_value_free(struct restart_option_value *value)
+{
+	free(value->string);
+	if (value->cmdlist != NULL)
+		cmd_list_free(value->cmdlist);
+}
+
+static void
 restart_options_free(struct restart_options *options)
 {
 	struct restart_option *option;
@@ -966,10 +976,10 @@ restart_options_free(struct restart_options *options)
 		option = &options->entries[i];
 		for (j = 0; j < option->item_count; j++) {
 			free(option->items[j].key);
-			free(option->items[j].string);
+			restart_option_value_free(&option->items[j].value);
 		}
 		free(option->items);
-		free(option->string);
+		restart_option_value_free(&option->value);
 		free(option->name);
 	}
 	free(options->entries);
@@ -1004,26 +1014,25 @@ restart_option_wire_type(const struct options_table_entry *oe)
 
 /* Capture one option value. */
 static int
-restart_option_capture_value(uint8_t type, union options_value *ov,
-    char **string, int64_t *number, struct restart_budget *budget,
+restart_option_capture_value(uint8_t type, const union options_value *ov,
+    struct restart_option_value *value, struct restart_budget *budget,
     char **cause)
 {
-	char	*printed;
-	int	 error;
-
 	switch (type) {
 	case RESTART_OPTION_USER:
 	case RESTART_OPTION_STRING:
-		return (restart_state_capture_string(ov->string, string, budget,
-		    "option value", cause));
+		return (restart_state_capture_string(ov->string, &value->string,
+		    budget, "option value", cause));
 	case RESTART_OPTION_COMMAND:
-		printed = cmd_list_print(ov->cmdlist, 0);
-		error = restart_state_capture_string(printed, string, budget,
-		    "option command", cause);
-		free(printed);
-		return (error);
+		if (ov->cmdlist == NULL) {
+			restart_set_cause(cause, "missing restart option command");
+			return (-1);
+		}
+		ov->cmdlist->references++;
+		value->cmdlist = ov->cmdlist;
+		return (0);
 	default:
-		*number = ov->number;
+		value->number = ov->number;
 		return (0);
 	}
 }
@@ -1056,24 +1065,33 @@ restart_options_capture(struct options *oo, struct restart_options *out,
 
 	for (o = options_first(oo); o != NULL; o = options_next(o)) {
 		name = options_name(o);
+		if (options_get_monitor_data(o) != NULL) {
+			restart_set_cause(cause,
+			    "restart does not support hook monitor %s (set-hook -B)",
+			    name);
+			return (-1);
+		}
 		entry = &out->entries[out->count++];
 		entry->type = restart_option_wire_type(options_table_entry(o));
 		if (entry->type == 0) {
 			restart_set_cause(cause, "unknown restart option type");
 			return (-1);
 		}
-		if (entry->type == RESTART_OPTION_USER && *name != '@') {
-			restart_set_cause(cause,
-			    "restart user option has no @ prefix");
-			return (-1);
+		if (entry->type == RESTART_OPTION_USER) {
+			if (*name != '@') {
+				restart_set_cause(cause,
+				    "restart user option has no @ prefix");
+				return (-1);
+			}
+			entry->hook_event = hooks_is_event(name);
 		}
 		if (restart_state_capture_string(name, &entry->name, budget,
 		    "option name", cause) != 0)
 			return (-1);
 		if (!options_is_array(o)) {
 			if (restart_option_capture_value(entry->type,
-			    options_entry_value(o), &entry->string,
-			    &entry->number, budget, cause) != 0)
+			    options_entry_value(o), &entry->value, budget,
+			    cause) != 0)
 				return (-1);
 			continue;
 		}
@@ -1100,8 +1118,8 @@ restart_options_capture(struct options *oo, struct restart_options *out,
 			    options_array_item_key(a), &item->key, budget,
 			    "option array key", cause) != 0 ||
 			    restart_option_capture_value(entry->type,
-			    options_array_item_value(a), &item->string,
-			    &item->number, budget, cause) != 0)
+			    options_array_item_value(a), &item->value, budget,
+			    cause) != 0)
 				return (-1);
 		}
 	}
@@ -1170,29 +1188,14 @@ restart_option_validate_number(const struct options_table_entry *oe,
 /* Check a string is one the option can hold. */
 static int
 restart_option_validate_string(const struct options_table_entry *oe,
-    const char *name, uint8_t type, const char *value, char **cause)
+    const char *name, const char *value, char **cause)
 {
-	struct cmd_parse_result	*pr;
-	struct cmd_parse_input	 pi;
-	struct style		 sy;
+	struct style	sy;
 
 	if (value == NULL) {
 		restart_set_cause(cause, "missing restart option %s value",
 		    name);
 		return (-1);
-	}
-	if (type == RESTART_OPTION_COMMAND) {
-		memset(&pi, 0, sizeof pi);
-		pi.flags = CMD_PARSE_PARSEONLY|CMD_PARSE_NOALIAS;
-		pr = cmd_parse_from_string(value, &pi);
-		if (pr->status != CMD_PARSE_SUCCESS) {
-			restart_set_cause(cause,
-			    "invalid restart option %s command", name);
-			free(pr->error);
-			return (-1);
-		}
-		cmd_list_free(pr->cmdlist);
-		return (0);
 	}
 	if (oe == NULL)
 		return (0);
@@ -1223,6 +1226,24 @@ restart_option_validate_string(const struct options_table_entry *oe,
 	return (0);
 }
 
+static int
+restart_option_validate_value(const struct options_table_entry *oe,
+    const char *name, uint8_t type, const struct restart_option_value *value,
+    char **cause)
+{
+	switch (type) {
+	case RESTART_OPTION_USER:
+	case RESTART_OPTION_STRING:
+		return (restart_option_validate_string(oe, name, value->string,
+		    cause));
+	case RESTART_OPTION_COMMAND:
+		return (0); /* Validated by restart_commands_read. */
+	default:
+		return (restart_option_validate_number(oe, name, type,
+		    value->number, cause));
+	}
+}
+
 /* Check one option. */
 static int
 restart_option_validate(const struct restart_option *entry, int scope,
@@ -1237,13 +1258,19 @@ restart_option_validate(const struct restart_option *entry, int scope,
 		restart_set_cause(cause, "empty restart option name");
 		return (-1);
 	}
-	if (entry->type == RESTART_OPTION_USER) {
-		if (*entry->name != '@' || entry->is_array ||
+	if (*entry->name == '@') {
+		if (entry->type != RESTART_OPTION_USER || entry->is_array ||
 		    options_search(entry->name) != NULL) {
-			restart_set_cause(cause, "invalid restart user option");
+			restart_set_cause(cause, "invalid restart user option %s",
+			    entry->name);
 			return (-1);
 		}
 	} else {
+		if (entry->type == RESTART_OPTION_USER) {
+			restart_set_cause(cause,
+			    "restart user option %s has no @ prefix", entry->name);
+			return (-1);
+		}
 		oe = options_search(entry->name);
 		if (oe == NULL)
 			return (0);
@@ -1267,53 +1294,15 @@ restart_option_validate(const struct restart_option *entry, int scope,
 		}
 	}
 
-	if (!entry->is_array) {
-		if (entry->item_count != 0 || entry->items != NULL) {
-			restart_set_cause(cause,
-			    "restart option has unexpected items");
-			return (-1);
-		}
-		if (entry->type == RESTART_OPTION_USER ||
-		    entry->type == RESTART_OPTION_STRING ||
-		    entry->type == RESTART_OPTION_COMMAND)
-			return (restart_option_validate_string(oe, entry->name,
-			    entry->type, entry->string, cause));
-		if (entry->string != NULL) {
-			restart_set_cause(cause,
-			    "restart option has the wrong value kind");
-			return (-1);
-		}
-		return (restart_option_validate_number(oe, entry->name,
-		    entry->type, entry->number, cause));
-	}
+	if (!entry->is_array)
+		return (restart_option_validate_value(oe, entry->name,
+		    entry->type, &entry->value, cause));
 
-	if (entry->string != NULL) {
-		restart_set_cause(cause, "restart array option has a scalar");
-		return (-1);
-	}
 	for (i = 0; i < entry->item_count; i++) {
 		item = &entry->items[i];
-		if (item->key == NULL) {
-			restart_set_cause(cause, "missing restart option key");
+		if (restart_option_validate_value(oe, entry->name, entry->type,
+		    &item->value, cause) != 0)
 			return (-1);
-		}
-		if (entry->type == RESTART_OPTION_USER ||
-		    entry->type == RESTART_OPTION_STRING ||
-		    entry->type == RESTART_OPTION_COMMAND) {
-			if (restart_option_validate_string(oe, entry->name,
-			    entry->type, item->string, cause) != 0)
-				return (-1);
-		} else {
-			if (item->string != NULL) {
-				restart_set_cause(cause,
-				    "restart option item has the wrong value "
-				    "kind");
-				return (-1);
-			}
-			if (restart_option_validate_number(oe, entry->name,
-			    entry->type, item->number, cause) != 0)
-				return (-1);
-		}
 	}
 	for (i = 0; i + 1 < entry->item_count; i++) {
 		if (options_array_key_cmp(entry->items[i].key,
@@ -2004,6 +1993,43 @@ struct restart_state_write_ctx {
 	size_t				  live_count;
 };
 
+static uint16_t
+restart_option_value_tag(uint8_t type, int item)
+{
+	switch (type) {
+	case RESTART_OPTION_USER:
+	case RESTART_OPTION_STRING:
+		return (item ? RESTART_ITEM_STRING_VALUE :
+		    RESTART_OPTION_STRING_VALUE);
+	case RESTART_OPTION_COMMAND:
+		return (item ? RESTART_ITEM_COMMAND_VALUE :
+		    RESTART_OPTION_COMMAND_VALUE);
+	default:
+		return (item ? RESTART_ITEM_NUMBER_VALUE :
+		    RESTART_OPTION_NUMBER_VALUE);
+	}
+}
+
+static int
+restart_option_write_value(struct restart_writer *rw,
+    struct restart_write_scope *scope, uint8_t type, int item,
+    const struct restart_option_value *value, char **cause)
+{
+	uint16_t tag = restart_option_value_tag(type, item);
+
+	switch (type) {
+	case RESTART_OPTION_USER:
+	case RESTART_OPTION_STRING:
+		return (restart_write_string(rw, scope, tag, value->string,
+		    "option value", cause));
+	case RESTART_OPTION_COMMAND:
+		return (restart_commands_write(rw, scope, tag, value->cmdlist,
+		    cause));
+	default:
+		return (restart_write_s64(rw, scope, tag, value->number, cause));
+	}
+}
+
 static int
 restart_options_write(struct restart_writer *rw,
     struct restart_write_scope *parent, uint16_t type,
@@ -2027,16 +2053,12 @@ restart_options_write(struct restart_writer *rw,
 		    restart_write_u8(rw, &entry, RESTART_OPTION_ARRAY,
 		    option->is_array, cause) != 0)
 			return (-1);
+		if (option->hook_event && restart_write_u8(rw, &entry,
+		    RESTART_OPTION_HOOK_EVENT, 1, cause) != 0)
+			return (-1);
 		if (!option->is_array) {
-			if (option->string != NULL) {
-				if (restart_write_string(rw, &entry,
-				    RESTART_OPTION_STRING_VALUE,
-				    option->string, "option value",
-				    cause) != 0)
-					return (-1);
-			} else if (restart_write_s64(rw, &entry,
-			    RESTART_OPTION_NUMBER_VALUE, option->number,
-			    cause) != 0)
+			if (restart_option_write_value(rw, &entry, option->type,
+			    0, &option->value, cause) != 0)
 				return (-1);
 		} else {
 			if (restart_write_container_begin(rw, &entry,
@@ -2049,19 +2071,9 @@ restart_options_write(struct restart_writer *rw,
 				    cause) != 0 ||
 				    restart_write_string(rw, &item,
 				    RESTART_ITEM_KEY, option->items[j].key,
-				    "option array key",
-				    cause) != 0)
-					return (-1);
-				if (option->items[j].string != NULL) {
-					if (restart_write_string(rw, &item,
-					    RESTART_ITEM_STRING_VALUE,
-					    option->items[j].string,
-					    "option array value",
-					    cause) != 0)
-						return (-1);
-				} else if (restart_write_s64(rw, &item,
-				    RESTART_ITEM_NUMBER_VALUE,
-				    option->items[j].number, cause) != 0)
+				    "option array key", cause) != 0 ||
+				    restart_option_write_value(rw, &item, option->type,
+				    1, &option->items[j].value, cause) != 0)
 					return (-1);
 				if (restart_write_container_end(rw, &item,
 				    cause) != 0)
@@ -2773,7 +2785,7 @@ restart_option_read_items(struct restart_record *record,
 		seen = 0;
 		while ((inner = restart_reader_next(&ir, &field, cause)) == 1) {
 			if (field.type < RESTART_ITEM_KEY ||
-			    field.type > RESTART_ITEM_NUMBER_VALUE) {
+			    field.type > RESTART_ITEM_COMMAND_VALUE) {
 				if (restart_state_unknown(&field, "option-item",
 				    cause) != 0)
 					return (-1);
@@ -2790,25 +2802,35 @@ restart_option_read_items(struct restart_record *record,
 					return (-1);
 				break;
 			case RESTART_ITEM_STRING_VALUE:
-				if (restart_read_string(&field, &item->string,
+				if (restart_read_string(&field, &item->value.string,
 				    budget, cause) != 0)
 					return (-1);
 				break;
 			case RESTART_ITEM_NUMBER_VALUE:
-				if (restart_read_s64(&field, &item->number,
+				if (restart_read_s64(&field, &item->value.number,
 				    cause) != 0 ||
 				    ibuf_size(&field.payload) != 0)
 					goto invalid;
+				break;
+			case RESTART_ITEM_COMMAND_VALUE:
+				if (restart_commands_read(&field, budget,
+				    &item->value.cmdlist, cause) != 0)
+					return (-1);
 				break;
 			}
 		}
 		if (inner == -1 ||
 		    restart_reader_finish_container(&ir, cause) != 0)
 			return (-1);
-		if ((seen & (1U << RESTART_ITEM_KEY)) == 0)
-			goto invalid;
-		if (((seen & (1U << RESTART_ITEM_STRING_VALUE)) != 0) ==
-		    ((seen & (1U << RESTART_ITEM_NUMBER_VALUE)) != 0))
+		if (option->type == RESTART_OPTION_COMMAND &&
+		    (seen & (1U << RESTART_ITEM_STRING_VALUE)) != 0) {
+			restart_set_cause(cause,
+			    "legacy text restart command option is unsupported");
+			return (-1);
+		}
+		if (seen != ((1U << RESTART_ITEM_KEY) |
+		    (1U << restart_option_value_tag(option->type, 1))) ||
+		    !options_restart_array_key_valid(item->key))
 			goto invalid;
 		if (option->item_count > 1 &&
 		    restart_option_item_cmp(
@@ -2834,9 +2856,9 @@ restart_options_read(struct restart_record *record,
     char **cause)
 {
 	struct restart_reader	 rr, er;
-	struct restart_record	 child, field;
+	struct restart_record	 child, field, items;
 	struct restart_option	*new, *option;
-	uint32_t		 seen;
+	uint32_t		 seen, expected;
 	int			 found, inner;
 	size_t			 i;
 
@@ -2865,7 +2887,7 @@ restart_options_read(struct restart_record *record,
 		seen = 0;
 		while ((inner = restart_reader_next(&er, &field, cause)) == 1) {
 			if (field.type < RESTART_OPTION_NAME ||
-			    field.type > RESTART_OPTION_ITEMS) {
+			    field.type > RESTART_OPTION_HOOK_EVENT) {
 				if (restart_state_unknown(&field, "option",
 				    cause) != 0)
 					return (-1);
@@ -2896,18 +2918,26 @@ restart_options_read(struct restart_record *record,
 				break;
 			case RESTART_OPTION_STRING_VALUE:
 				if (restart_read_string(&field,
-				    &option->string, budget, cause) != 0)
+				    &option->value.string, budget, cause) != 0)
 					return (-1);
 				break;
 			case RESTART_OPTION_NUMBER_VALUE:
-				if (restart_read_s64(&field, &option->number,
+				if (restart_read_s64(&field, &option->value.number,
 				    cause) != 0 ||
 				    ibuf_size(&field.payload) != 0)
 					goto invalid;
 				break;
 			case RESTART_OPTION_ITEMS:
-				if (restart_option_read_items(&field, option,
-				    budget, cause) != 0)
+				items = field;
+				break;
+			case RESTART_OPTION_COMMAND_VALUE:
+				if (restart_commands_read(&field, budget,
+				    &option->value.cmdlist, cause) != 0)
+					return (-1);
+				break;
+			case RESTART_OPTION_HOOK_EVENT:
+				if (restart_state_read_bool(&field,
+				    &option->hook_event, cause) != 0)
 					return (-1);
 				break;
 			}
@@ -2915,21 +2945,25 @@ restart_options_read(struct restart_record *record,
 		if (inner == -1 ||
 		    restart_reader_finish_container(&er, cause) != 0)
 			return (-1);
-		if ((seen & 0x0eU) != 0x0eU)
-			goto invalid;
-		if (option->is_array) {
-			if ((seen & (1U << RESTART_OPTION_ITEMS)) == 0 ||
-			    (seen & ((1U << RESTART_OPTION_STRING_VALUE) |
-			    (1U << RESTART_OPTION_NUMBER_VALUE))) != 0)
-				goto invalid;
-		} else {
-			if ((seen & (1U << RESTART_OPTION_ITEMS)) != 0)
-				goto invalid;
-			if (((seen & (1U << RESTART_OPTION_STRING_VALUE)) !=
-			    0) == ((seen &
-			    (1U << RESTART_OPTION_NUMBER_VALUE)) != 0))
-				goto invalid;
+		expected = (1U << RESTART_OPTION_NAME) |
+		    (1U << RESTART_OPTION_TYPE) | (1U << RESTART_OPTION_ARRAY);
+		if (option->is_array)
+			expected |= 1U << RESTART_OPTION_ITEMS;
+		else
+			expected |= 1U << restart_option_value_tag(option->type, 0);
+		if (option->hook_event && option->type == RESTART_OPTION_USER)
+			expected |= 1U << RESTART_OPTION_HOOK_EVENT;
+		if (option->type == RESTART_OPTION_COMMAND &&
+		    (seen & (1U << RESTART_OPTION_STRING_VALUE)) != 0) {
+			restart_set_cause(cause,
+			    "legacy text restart command option is unsupported");
+			return (-1);
 		}
+		if (seen != expected)
+			goto invalid;
+		if (option->is_array && restart_option_read_items(&items, option,
+		    budget, cause) != 0)
+			return (-1);
 	}
 	if (found == -1 || restart_reader_finish_container(&rr, cause) != 0)
 		return (-1);
@@ -4019,13 +4053,12 @@ restart_panes_read(struct restart_record *record, struct restart_state *state,
 				if (restart_read_u8(&field, &pane->lifecycle,
 				    cause) != 0)
 					return (-1);
-				if (pane->lifecycle <
-				    RESTART_LIFECYCLE_LIVE_FD ||
-				    pane->lifecycle >
-				RESTART_LIFECYCLE_INACTIVE) {
+				if (pane->lifecycle < RESTART_LIFECYCLE_LIVE_FD ||
+				    (pane->lifecycle >
+				    RESTART_LIFECYCLE_DRAINING_UNKNOWN &&
+				    pane->lifecycle != RESTART_LIFECYCLE_INACTIVE)) {
 					restart_set_cause(cause,
-					    "invalid restart pane "
-					        "lifecycle");
+					    "invalid restart pane lifecycle");
 					return (-1);
 				}
 				break;
@@ -4800,7 +4833,7 @@ restart_layout_tiled(const struct restart_layout_cell *cell)
 	size_t	i;
 
 	if (cell->type == RESTART_LAYOUT_PANE)
-		return (!cell->have_z);
+		return (!cell->floating);
 	for (i = 0; i < cell->child_count; i++) {
 		if (restart_layout_tiled(cell->children[i]))
 			return (1);
@@ -4809,10 +4842,11 @@ restart_layout_tiled(const struct restart_layout_cell *cell)
 }
 
 static int
-restart_layout_geometry(const struct restart_layout_cell *cell, char **cause)
+restart_layout_geometry(const struct restart_layout_cell *cell, int live,
+    char **cause)
 {
 	const struct restart_layout_cell	*child;
-	uint64_t				 total = 0;
+	int64_t					 total = 0;
 	size_t					 i;
 
 	if (cell->type == RESTART_LAYOUT_PANE)
@@ -4822,15 +4856,19 @@ restart_layout_geometry(const struct restart_layout_cell *cell, char **cause)
 		if (!restart_layout_tiled(child))
 			continue;
 		if (cell->type == RESTART_LAYOUT_HORIZONTAL) {
-			if (child->sy != cell->sy)
+			if (child->sy != cell->sy ||
+			    (live && (child->xoff != cell->xoff + total ||
+			    child->yoff != cell->yoff)))
 				goto invalid;
-			total += (uint64_t)child->sx + 1;
+			total += (int64_t)child->sx + 1;
 		} else {
-			if (child->sx != cell->sx)
+			if (child->sx != cell->sx ||
+			    (live && (child->xoff != cell->xoff ||
+			    child->yoff != cell->yoff + total)))
 				goto invalid;
-			total += (uint64_t)child->sy + 1;
+			total += (int64_t)child->sy + 1;
 		}
-		if (restart_layout_geometry(child, cause) != 0)
+		if (restart_layout_geometry(child, live, cause) != 0)
 			return (-1);
 	}
 	if (total != 0) {
@@ -4872,7 +4910,7 @@ restart_options_get_number(const struct restart_options *options,
 			continue;
 		if (options->entries[i].is_array)
 			return (-1);
-		*out = options->entries[i].number;
+		*out = options->entries[i].value.number;
 		return (0);
 	}
 	return (-1);
@@ -4936,7 +4974,7 @@ restart_id_position_find(const struct restart_id_position *index, size_t count,
 static int
 restart_layout_validate(const struct restart_state *state,
     struct restart_window *window, struct restart_layout *layout, int visible,
-    int geometry, int64_t base, struct restart_budget *budget, char **cause)
+    int live, int64_t base, struct restart_budget *budget, char **cause)
 {
 	struct restart_layout_cell	**leaves, *leaf;
 	struct restart_pane		 *pane;
@@ -4945,22 +4983,16 @@ restart_layout_validate(const struct restart_state *state,
 	uint32_t			 *keys = NULL;
 	size_t				 *prefix = NULL;
 	size_t				  count = 0, i, j, seen, running;
-	uint32_t			  expect, gap, common = 0;
-	int64_t				  scrollbars;
-	int				  tiled = 0, error = -1, reserve;
+	uint32_t			  expect;
+	int				  tiled = 0, error = -1;
 
-	if (restart_layout_geometry(layout->root, cause) != 0)
+	if (live && !layout->root->floating &&
+	    (layout->root->xoff != 0 || layout->root->yoff != 0)) {
+		restart_set_cause(cause, "invalid restart layout root offset");
 		return (-1);
-	/*
-	 * Only the always setting reserves space; modal and autohide draw
-	 * over the pane and leave its size alone.
-	 */
-	if (restart_options_get_number(&window->options, "pane-scrollbars",
-	    &scrollbars) != 0 &&
-	    restart_options_get_number(&state->global_window_options,
-	    "pane-scrollbars", &scrollbars) != 0)
-		scrollbars = PANE_SCROLLBARS_OFF;
-	reserve = (scrollbars == PANE_SCROLLBARS_ALWAYS);
+	}
+	if (restart_layout_geometry(layout->root, live, cause) != 0)
+		return (-1);
 	if (layout->leaf_count == 0) {
 		restart_set_cause(cause, "restart layout has no pane");
 		return (-1);
@@ -5014,28 +5046,11 @@ restart_layout_validate(const struct restart_state *state,
 		pane = restart_find_pane(state, leaf->pane_id);
 		if (pane == NULL || pane->window_id != window->id)
 			goto invalid;
-		/*
-		 * A reserved scrollbar makes the pane narrower than the cell
-		 * that holds it, so requiring equality rejects every server
-		 * with pane-scrollbars set to always. The contract states the
-		 * relationship as the pane plus any reserved width equalling
-		 * the cell; the width itself comes from a style and is not on
-		 * the wire, so what is checked here is that the height is
-		 * exact, the cell is never narrower than its pane, and any
-		 * reserve is both permitted by the option and the same for
-		 * every pane in the window.
-		 */
-		if (geometry) {
-			if (leaf->sy != pane->sy || leaf->sx < pane->sx)
-				goto invalid;
-			gap = leaf->sx - pane->sx;
-			if (gap != 0 && !reserve)
-				goto invalid;
-			if (gap != 0 && common != 0 && gap != common)
-				goto invalid;
-			if (gap != 0)
-				common = gap;
-		}
+		/* Per-pane scrollbars and a border row can reduce the usable
+		 * size. Check exact dimensions and offsets after style restore. */
+		if (live && (leaf->sx < pane->sx || leaf->sy < pane->sy ||
+		    leaf->sy - pane->sy > 1))
+			goto invalid;
 		if (!restart_id_position_find(order, window->pane_order.count,
 		    leaf->pane_id, &seen))
 			goto invalid;
@@ -5253,11 +5268,15 @@ restart_state_validate_lifecycles(const struct restart_state *state,
 			wants_result = 0;
 			wants_time = 1;
 			break;
-		default:
+		case RESTART_LIFECYCLE_EMPTY:
+		case RESTART_LIFECYCLE_INACTIVE:
 			wants_key = 0;
 			wants_result = 0;
 			wants_time = 0;
 			break;
+		default:
+			restart_set_cause(cause, "invalid restart pane lifecycle");
+			return (-1);
 		}
 		if (pane->have_result != wants_result) {
 			restart_set_cause(cause, "restart pane result does "
@@ -5331,7 +5350,6 @@ restart_state_validate_terminals(const struct restart_state *state,
 		switch (pane->lifecycle) {
 		case RESTART_LIFECYCLE_DEAD_KNOWN:
 		case RESTART_LIFECYCLE_DEAD_UNKNOWN:
-		case RESTART_LIFECYCLE_EXITED_UNKNOWN:
 		case RESTART_LIFECYCLE_INACTIVE:
 			if (pane->terminal->pty_input.size != 0 ||
 			    pane->terminal->pty_output.size != 0) {
@@ -5562,11 +5580,8 @@ restart_pane_classify(struct window_pane *wp, struct restart_pane *pane,
 			    "restart pane has an open fd with no bufferevent");
 			return (-1);
 		}
-		if (bufferevent_get_enabled(wp->event) & (EV_READ|EV_WRITE)) {
-			restart_set_cause(cause,
-			    "restart pane bufferevent is still enabled");
-			return (-1);
-		}
+		/* Captured in a fork with no event dispatch. Do not disarm the
+		 * parent's shared kernel event backend from the child. */
 		if (bits == 0)
 			pane->lifecycle = RESTART_LIFECYCLE_LIVE_FD;
 		else if (bits == (PANE_EXITED|PANE_STATUSREADY))
@@ -5583,8 +5598,6 @@ restart_pane_classify(struct window_pane *wp, struct restart_pane *pane,
 		pane->lifecycle = RESTART_LIFECYCLE_DEAD_KNOWN;
 	else if (bits == (PANE_EXITED|PANE_STATUSDRAWN))
 		pane->lifecycle = RESTART_LIFECYCLE_DEAD_UNKNOWN;
-	else if (bits == PANE_EXITED && wp->pid > 0)
-		pane->lifecycle = RESTART_LIFECYCLE_EXITED_UNKNOWN;
 	else
 		goto invalid;
 	return (0);
@@ -5651,7 +5664,6 @@ restart_pane_validate_live(const struct restart_pane *pane,
 	switch (pane->lifecycle) {
 	case RESTART_LIFECYCLE_DEAD_KNOWN:
 	case RESTART_LIFECYCLE_DEAD_UNKNOWN:
-	case RESTART_LIFECYCLE_EXITED_UNKNOWN:
 	case RESTART_LIFECYCLE_INACTIVE:
 		if (input != 0 || output != 0) {
 			restart_set_cause(cause,
@@ -6207,6 +6219,8 @@ restart_state_write(struct restart_writer *rw,
 	    restart_panes_write(rw, &rw->top, ctx, cause) != 0 ||
 	    restart_descriptors_write(rw, &rw->top, state, cause) != 0 ||
 	    restart_buffers_write(rw, &rw->top, state, cause) != 0 ||
+	    restart_keys_write(rw, &rw->top, RESTART_SERVER_KEY_TABLES,
+	    cause) != 0 ||
 	    restart_write_envelope_end(rw, cause) != 0)
 		return (-1);
 	return (0);
@@ -6369,7 +6383,7 @@ restart_state_decode(const void *data, size_t size,
 	state->features = rr.required_features;
 	while ((found = restart_reader_next(&rr, &record, cause)) == 1) {
 		if (record.type < RESTART_SERVER_META ||
-		    record.type > RESTART_SERVER_BUFFERS) {
+		    record.type > RESTART_SERVER_KEY_TABLES) {
 			if (restart_state_unknown(&record, "server",
 			    cause) != 0)
 				goto fail;
@@ -6440,11 +6454,16 @@ restart_state_decode(const void *data, size_t size,
 			    cause) != 0)
 				goto fail;
 			break;
+		case RESTART_SERVER_KEY_TABLES:
+			if (restart_keys_read(&record, rr.budget, &state->key_tables,
+			    cause) != 0)
+				goto fail;
+			break;
 		}
 	}
 	if (found == -1 || restart_reader_finish_envelope(&rr, cause) != 0)
 		goto fail;
-	if ((seen & 0x0ffeU) != 0x0ffeU) {
+	if ((seen & 0x0ffeU) != 0x0ffeU || state->key_tables == NULL) {
 		restart_set_cause(cause, "missing restart server record");
 		goto fail;
 	}
@@ -6486,6 +6505,7 @@ restart_state_free(struct restart_state *state)
 		free(state->buffers[i].name);
 	}
 	free(state->buffers);
+	key_bindings_restart_free(state->key_tables);
 	restart_options_free(&state->global_window_options);
 	restart_options_free(&state->global_session_options);
 	restart_options_free(&state->global_options);
@@ -6520,81 +6540,25 @@ restart_state_descriptor_at(const struct restart_state *state, size_t index,
 	*pid = (pid_t)key->pid;
 	return (0);
 }
-/*
- * One entry of the lifecycle-7 cascade queue.
- *
- * The queue is sized before finalization and an object is marked removed when
- * its work is accepted, so a pointer reached twice is queued once. That is
- * what keeps every reverse link, reference, event, duplicate and object
- * released exactly once, and it is why the cascade never recurses through
- * deferred destruction.
- */
-enum restart_work_kind {
-	RESTART_WORK_PANE,
-	RESTART_WORK_WINDOW,
-	RESTART_WORK_SESSION,
-	RESTART_WORK_GROUP
-};
-
-struct restart_work {
-	enum restart_work_kind	 kind;
-	size_t			 index;
-};
-
-
-/* Build one option value into a set. */
+/* Build one array item into its local option entry. */
 static int
-restart_option_build(struct options *oo, const struct restart_option *entry,
-    const char *key, const char *string, int64_t number, char **cause)
+restart_option_build_item(struct options_entry *o, uint8_t type,
+    const struct restart_option_item *item, char **cause)
 {
-	struct options_entry			*o;
-	const struct options_table_entry	*oe;
-	char					*value = NULL;
-	int					 error;
+	const struct restart_option_value *value = &item->value;
 
-	if (entry->type == RESTART_OPTION_USER) {
-		options_set_string(oo, entry->name, 0, "%s", string);
-		return (0);
-	}
-	oe = options_search(entry->name);
-	if (oe == NULL)
-		return (0);
-
-	if (!entry->is_array) {
-		/*
-		 * Some of these sets have no parent, and without one the
-		 * setters fatal rather than create an option that is missing.
-		 */
-		if (options_get_only(oo, entry->name) == NULL)
-			options_default(oo, oe);
-		switch (entry->type) {
-		case RESTART_OPTION_STRING:
-			options_set_string(oo, entry->name, 0, "%s", string);
-			return (0);
-		case RESTART_OPTION_COMMAND:
-			return (options_from_string(oo, oe, entry->name,
-			    string, 0, cause));
-		default:
-			options_set_number(oo, entry->name, number);
-			return (0);
-		}
-	}
-
-	o = options_get_only(oo, entry->name);
-	if (o == NULL)
-		o = options_empty(oo, oe);
-	switch (entry->type) {
+	switch (type) {
 	case RESTART_OPTION_STRING:
+		return (options_array_set(o, item->key, value->string, 0, cause));
 	case RESTART_OPTION_COMMAND:
-		return (options_array_set(o, key, string, 0, cause));
+		return (options_restart_array_set_command(o, item->key,
+		    value->cmdlist, cause));
 	case RESTART_OPTION_COLOUR:
-		xasprintf(&value, "%s", colour_tostring(number));
-		error = options_array_set(o, key, value, 0, cause);
-		free(value);
-		return (error);
+		return (options_array_set(o, item->key,
+		    colour_tostring(value->number), 0, cause));
 	}
 	restart_set_cause(cause, "restart option %s cannot be an array",
-	    entry->name);
+	    options_name(o));
 	return (-1);
 }
 
@@ -6736,8 +6700,8 @@ restart_environment_build(const struct restart_environment *in)
 }
 
 /*
- * Build a set of options. An option the table has and the checkpoint does not
- * takes its default, which is what lets an older checkpoint be read.
+ * Build a set of options. Populate defaults only at the roots; a missing
+ * local entry must continue to inherit from its parent.
  */
 static int
 restart_options_build(const struct restart_options *in, struct options *parent,
@@ -6745,7 +6709,9 @@ restart_options_build(const struct restart_options *in, struct options *parent,
 {
 	const struct options_table_entry	*oe;
 	const struct restart_option		*entry;
+	const struct restart_option_value	*value;
 	struct options				*oo;
+	struct options_entry			*o;
 	size_t					 i, j;
 
 	*out = NULL;
@@ -6753,21 +6719,40 @@ restart_options_build(const struct restart_options *in, struct options *parent,
 
 	for (i = 0; i < in->count; i++) {
 		entry = &in->entries[i];
-		if (!entry->is_array) {
-			if (restart_option_build(oo, entry, NULL,
-			    entry->string, entry->number, cause) != 0)
-				goto fail;
+		value = &entry->value;
+		if (entry->type == RESTART_OPTION_USER) {
+			options_set_string(oo, entry->name, 0, "%s", value->string);
 			continue;
 		}
-		for (j = 0; j < entry->item_count; j++) {
-			if (restart_option_build(oo, entry,
-			    entry->items[j].key, entry->items[j].string,
-			    entry->items[j].number, cause) != 0)
-				goto fail;
+		oe = options_search(entry->name);
+		if (oe == NULL)
+			continue;
+
+		/* Even an empty local array overrides the parent. */
+		o = options_empty(oo, oe);
+		if (entry->is_array) {
+			for (j = 0; j < entry->item_count; j++) {
+				if (restart_option_build_item(o, entry->type,
+				    &entry->items[j], cause) != 0)
+					goto fail;
+			}
+			continue;
+		}
+		switch (entry->type) {
+		case RESTART_OPTION_STRING:
+			options_set_string(oo, entry->name, 0, "%s", value->string);
+			break;
+		case RESTART_OPTION_COMMAND:
+			value->cmdlist->references++;
+			options_set_command(oo, entry->name, value->cmdlist);
+			break;
+		default:
+			options_set_number(oo, entry->name, value->number);
+			break;
 		}
 	}
 
-	if (in->scope != 0) {
+	if (parent == NULL && in->scope != 0) {
 		for (oe = options_table; oe->name != NULL; oe++) {
 			if ((oe->scope & in->scope) == 0)
 				continue;
@@ -6782,6 +6767,34 @@ restart_options_build(const struct restart_options *in, struct options *parent,
 fail:
 	options_free(oo);
 	return (-1);
+}
+
+/* Register custom events only when installing the decoded option sets. */
+static void
+restart_options_publish_hooks(const struct restart_options *in)
+{
+	size_t i;
+
+	for (i = 0; i < in->count; i++) {
+		if (in->entries[i].hook_event)
+			hooks_add_event(in->entries[i].name);
+	}
+}
+
+static void
+restart_state_publish_option_hooks(const struct restart_state *state)
+{
+	size_t i;
+
+	restart_options_publish_hooks(&state->global_options);
+	restart_options_publish_hooks(&state->global_session_options);
+	restart_options_publish_hooks(&state->global_window_options);
+	for (i = 0; i < state->session_count; i++)
+		restart_options_publish_hooks(&state->sessions[i].options);
+	for (i = 0; i < state->window_count; i++)
+		restart_options_publish_hooks(&state->windows[i].options);
+	for (i = 0; i < state->pane_count; i++)
+		restart_options_publish_hooks(&state->panes[i].options);
 }
 
 struct restart_apply_context {
@@ -6799,27 +6812,14 @@ struct restart_apply_context {
 	struct utf8_restart_cache	*utf8_cache;
 
 	struct session			**sessions_by_id;
-	struct session_group		**groups_by_record;
 	struct window			**windows_by_id;
 	struct window_pane		**panes_by_id;
 	struct restart_terminal_prepared **terminals;
-	struct restart_terminal_prepared **survivors;
 	int				*borrowed_fds;
 	int				*duplicate_fds;
 
-	uint8_t				*removed_sessions;
-	uint8_t				*removed_groups;
-	uint8_t				*removed_windows;
-	uint8_t				*removed_panes;
-
-	struct restart_work		*work;
-	size_t				 work_count;
-	size_t				 work_head;
-	size_t				 work_capacity;
-
 	size_t				 pane_count;
 	size_t				 descriptor_count;
-	size_t				 input_buffer_size;
 
 	struct timeval			 start_time;
 	uint32_t			 next_session_id;
@@ -6827,8 +6827,6 @@ struct restart_apply_context {
 	uint32_t			 next_pane_id;
 	uint32_t			 next_active_point;
 	long long			 next_hyperlink_external_id;
-
-	int				 published;
 };
 
 static int
@@ -6857,39 +6855,19 @@ restart_apply_init(struct restart_apply_context *ctx)
 	RB_INIT(&ctx->panes);
 }
 
-/*
- * Releases every candidate allocation and leaves the live roots, globals and
- * counters exactly as they were. Safe to call at any point before the first
- * terminal commit.
- */
-/*
- * The index arrays, the removal bitmaps and the work queue. None of these is
- * part of the published graph, so both endings release them: rollback because
- * the candidate is being discarded, and publication because ownership of the
- * graph moved and the scratch that built it did not move with it.
- *
- * Shared rather than duplicated, because a scratch array added to one path
- * and not the other leaks only on whichever ending is rarer, and until
- * publication existed the rare one was never taken.
- */
+/* These arrays are scratch for both publication and rollback. */
 static void
 restart_apply_release_scratch(struct restart_apply_context *ctx)
 {
 	free(ctx->sessions_by_id);
-	free(ctx->groups_by_record);
 	free(ctx->windows_by_id);
 	free(ctx->panes_by_id);
 	free(ctx->terminals);
-	free(ctx->survivors);
 	free(ctx->borrowed_fds);
 	free(ctx->duplicate_fds);
-	free(ctx->removed_sessions);
-	free(ctx->removed_groups);
-	free(ctx->removed_windows);
-	free(ctx->removed_panes);
-	free(ctx->work);
 }
 
+/* Destroy the detached candidate without touching the live roots. */
 static void
 restart_apply_rollback(struct restart_apply_context *ctx)
 {
@@ -6927,9 +6905,12 @@ restart_apply_rollback(struct restart_apply_context *ctx)
 
 	utf8_restart_discard_width_cache(ctx->utf8_cache);
 	environ_free(ctx->global_environ);
-	options_free(ctx->global_w_options);
-	options_free(ctx->global_s_options);
-	options_free(ctx->global_options);
+	if (ctx->global_w_options != NULL)
+		options_free(ctx->global_w_options);
+	if (ctx->global_s_options != NULL)
+		options_free(ctx->global_s_options);
+	if (ctx->global_options != NULL)
+		options_free(ctx->global_options);
 
 	restart_apply_release_scratch(ctx);
 	restart_apply_init(ctx);
@@ -7014,14 +6995,6 @@ restart_apply_indexes(struct restart_apply_context *ctx,
 			return (-1);
 	}
 
-	if (state->group_count != 0) {
-		ctx->groups_by_record = restart_calloc(&ctx->budget,
-		    state->group_count,
-		    sizeof *ctx->groups_by_record, cause);
-		if (ctx->groups_by_record == NULL)
-			return (-1);
-	}
-
 	if (state->window_count != 0) {
 		ctx->windows_by_id = restart_calloc(&ctx->budget,
 		    state->window_count,
@@ -7044,43 +7017,6 @@ restart_apply_indexes(struct restart_apply_context *ctx,
 		    sizeof *ctx->terminals, cause);
 		if (ctx->terminals == NULL)
 			return (-1);
-		ctx->survivors = restart_calloc(&ctx->budget,
-		    state->pane_count,
-		    sizeof *ctx->survivors, cause);
-		if (ctx->survivors == NULL)
-			return (-1);
-	}
-
-	if (state->session_count != 0) {
-		ctx->removed_sessions = restart_calloc(&ctx->budget,
-		    state->session_count,
-		    sizeof *ctx->removed_sessions, cause);
-		if (ctx->removed_sessions == NULL)
-			return (-1);
-	}
-
-	if (state->group_count != 0) {
-		ctx->removed_groups = restart_calloc(&ctx->budget,
-		    state->group_count,
-		    sizeof *ctx->removed_groups, cause);
-		if (ctx->removed_groups == NULL)
-			return (-1);
-	}
-
-	if (state->window_count != 0) {
-		ctx->removed_windows = restart_calloc(&ctx->budget,
-		    state->window_count,
-		    sizeof *ctx->removed_windows, cause);
-		if (ctx->removed_windows == NULL)
-			return (-1);
-	}
-
-	if (state->pane_count != 0) {
-		ctx->removed_panes = restart_calloc(&ctx->budget,
-		    state->pane_count,
-		    sizeof *ctx->removed_panes, cause);
-		if (ctx->removed_panes == NULL)
-			return (-1);
 	}
 
 	if (state->descriptor_count != 0) {
@@ -7091,20 +7027,6 @@ restart_apply_indexes(struct restart_apply_context *ctx,
 		ctx->duplicate_fds = restart_apply_fds(ctx,
 		    state->descriptor_count, cause);
 		if (ctx->duplicate_fds == NULL)
-			return (-1);
-	}
-
-	/*
-	 * One slot per object that can be removed. Every index is accepted at
-	 * most once, so this cannot overflow and the cascade needs no growth
-	 * path in the middle of an unwindable transaction.
-	 */
-	ctx->work_capacity = state->session_count + state->group_count +
-	    state->window_count + state->pane_count;
-	if (ctx->work_capacity != 0) {
-		ctx->work = restart_calloc(&ctx->budget, ctx->work_capacity,
-		    sizeof *ctx->work, cause);
-		if (ctx->work == NULL)
 			return (-1);
 	}
 
@@ -7802,7 +7724,6 @@ restart_apply_groups(struct restart_apply_context *ctx,
 		if (session_group_restart_create(&ctx->groups, in->name,
 		    &sg, cause) != 0)
 			return (-1);
-		ctx->groups_by_record[i] = sg;
 		if (in->members.count == 0) {
 			restart_set_cause(cause, "restart group is empty");
 			return (-1);
@@ -7903,8 +7824,7 @@ restart_apply_wait_status(uint8_t kind, uint32_t value, int *out, char **cause)
 /*
  * Derives the runtime state for one pane from its serialized lifecycle. The
  * descriptor-backed lifecycles get their fd and event later; this sets only
- * the flags, status and times, and leaves lifecycle 7 in its pre-finalization
- * form.
+ * the flags, status and times.
  */
 static int
 restart_apply_pane_lifecycle(const struct restart_pane *in,
@@ -7932,9 +7852,6 @@ restart_apply_pane_lifecycle(const struct restart_pane *in,
 		exited = known = 1;
 		break;
 	case RESTART_LIFECYCLE_DRAINING_UNKNOWN:
-		exited = 1;
-		break;
-	case RESTART_LIFECYCLE_EXITED_UNKNOWN:
 		exited = 1;
 		break;
 	case RESTART_LIFECYCLE_INACTIVE:
@@ -8037,9 +7954,9 @@ restart_pane_adopt_tty(struct window_pane *wp, int fd, const char *recorded,
 		    "restart descriptor has no terminal name");
 		return (-1);
 	}
-	if (recorded != NULL && strcmp(name, recorded) != 0) {
-		log_debug("%s: pane %%%u terminal name changed across restart, "
-		    "recorded %s, actual %s", __func__, wp->id, recorded, name);
+	if (recorded == NULL || strcmp(name, recorded) != 0) {
+		restart_set_cause(cause, "restart pane terminal mismatch");
+		return (-1);
 	}
 	strlcpy(wp->tty, name, sizeof wp->tty);
 	return (0);
@@ -8075,8 +7992,7 @@ restart_apply_descriptors(struct restart_apply_context *ctx,
 		lifecycle = state->panes[index].lifecycle;
 		if ((lifecycle != RESTART_LIFECYCLE_LIVE_FD &&
 		    lifecycle != RESTART_LIFECYCLE_DRAINING_KNOWN &&
-		    lifecycle != RESTART_LIFECYCLE_DRAINING_UNKNOWN &&
-		    lifecycle != RESTART_LIFECYCLE_EXITED_UNKNOWN) ||
+		    lifecycle != RESTART_LIFECYCLE_DRAINING_UNKNOWN) ||
 		    (wp->flags & PANE_STATUSDRAWN)) {
 			restart_set_cause(cause,
 			    "restart descriptor names a pane without a live "
@@ -8142,601 +8058,51 @@ restart_apply_descriptors(struct restart_apply_context *ctx,
 	return (0);
 }
 
-/*
- * Nonallocating reference algebra over the built graph. Runs before any
- * lifecycle-7 cascade and again after it, so a cascade that drops a reference
- * or strands a reverse link is caught before anything is published. Counts are
- * checked against the DTO counts rather than accumulated freely, so an
- * overflow cannot pass as a match.
- */
-/*
- * Accept work for an object, once. Returns zero if it was already accepted,
- * which is how a pointer reached from two directions is acted on exactly
- * once.
- */
+/* Derive caches from the candidate's option trees. */
 static int
-restart_apply_queue(struct restart_apply_context *ctx,
-    enum restart_work_kind kind, size_t index)
+restart_apply_derive(struct restart_apply_context *ctx, char **cause)
 {
-	uint8_t	*removed;
-
-	switch (kind) {
-	case RESTART_WORK_PANE:
-		removed = ctx->removed_panes;
-		break;
-	case RESTART_WORK_WINDOW:
-		removed = ctx->removed_windows;
-		break;
-	case RESTART_WORK_SESSION:
-		removed = ctx->removed_sessions;
-		break;
-	default:
-		removed = ctx->removed_groups;
-		break;
-	}
-	if (removed == NULL || removed[index])
-		return (0);
-	removed[index] = 1;
-
-	ctx->work[ctx->work_count].kind = kind;
-	ctx->work[ctx->work_count].index = index;
-	ctx->work_count++;
-	return (1);
-}
-
-static size_t
-restart_apply_find_window_index(const struct restart_state *state, uint32_t id)
-{
-	size_t	low = 0, high = state->window_count, mid;
-
-	while (low < high) {
-		mid = low + (high - low) / 2;
-		if (state->windows[mid].id == id)
-			return (mid);
-		if (state->windows[mid].id < id)
-			low = mid + 1;
-		else
-			high = mid;
-	}
-	return (SIZE_MAX);
-}
-
-/*
- * Retain an exited-unknown pane as the observable lifecycle-4 state.
- *
- * One current time is taken before anything changes, so every pane retained
- * in one apply agrees. No hook, no format expansion and no screen mutation:
- * the checkpointed terminal has to stay byte exact, and remain-on-exit-format
- * is drawn by the runtime path rather than by startup finalization.
- */
-static void
-restart_apply_retain_exited(struct window_pane *wp)
-{
-	struct timeval	tv;
-
-	gettimeofday(&tv, NULL);
-	wp->dead_time = tv;
-
-	wp->flags |= PANE_STATUSDRAWN;
-	wp->flags &= ~PANE_STATUSREADY;
-}
-
-static int restart_apply_remove_pane(struct restart_apply_context *,
-    const struct restart_state *, size_t, char **);
-static int restart_apply_remove_window(struct restart_apply_context *,
-    const struct restart_state *, size_t, char **);
-static int restart_apply_remove_session(struct restart_apply_context *,
-    const struct restart_state *, size_t, char **);
-static int restart_apply_remove_group(struct restart_apply_context *,
-    const struct restart_state *, size_t, char **);
-
-/*
- * Which candidate group holds this session, by record index.
- *
- * session_group_contains walks the live root, which is empty during apply, so
- * membership has to be resolved against the candidate groups instead.
- */
-static size_t
-restart_apply_find_group_record(struct restart_apply_context *ctx,
-    const struct restart_state *state, struct session *s)
-{
-	struct session_group	*sg;
-	struct session		*member;
-	size_t			 i;
-
-	for (i = 0; i < state->group_count; i++) {
-		sg = ctx->groups_by_record[i];
-		if (sg == NULL)
-			continue;
-		TAILQ_FOREACH(member, &sg->sessions, gentry) {
-			if (member == s)
-				return (i);
-		}
-	}
-	return (SIZE_MAX);
-}
-
-static int
-restart_apply_remove_pane(struct restart_apply_context *ctx,
-    const struct restart_state *state, size_t index, char **cause)
-{
-	struct window_pane	*wp = ctx->panes_by_id[index];
 	struct window		*w;
-	size_t			 windex;
-
-	if (wp == NULL)
-		return (0);
-	w = wp->window;
-
-	if (w != NULL)
-		layout_restart_remove_pane(w, wp);
-
-	window_pane_restart_remove(&ctx->panes, wp);
-	ctx->panes_by_id[index] = NULL;
-
-	if (w != NULL && TAILQ_EMPTY(&w->panes)) {
-		windex = restart_apply_find_window_index(state, w->id);
-		if (windex == SIZE_MAX) {
-			restart_set_cause(cause,
-			    "restart cascade reached an unknown window");
-			return (-1);
-		}
-		restart_apply_queue(ctx, RESTART_WORK_WINDOW, windex);
-	}
-	return (0);
-}
-
-static int
-restart_apply_remove_window(struct restart_apply_context *ctx,
-    const struct restart_state *state, size_t index, char **cause)
-{
-	struct window		*w = ctx->windows_by_id[index];
-	struct window_pane	*wp, *wp1;
-	struct session		*s;
-	struct winlink		*wl, *wl1;
-	size_t			 i, pindex;
-
-	if (w == NULL)
-		return (0);
-
-	RB_FOREACH_SAFE(wp, window_pane_tree, &ctx->panes, wp1) {
-		if (wp->window != w)
-			continue;
-		pindex = restart_apply_find_pane_index(state, wp->id);
-		if (pindex == SIZE_MAX) {
-			restart_set_cause(cause,
-			    "restart cascade reached an unknown pane");
-			return (-1);
-		}
-		if (restart_apply_queue(ctx, RESTART_WORK_PANE, pindex) &&
-		    restart_apply_remove_pane(ctx, state, pindex, cause) != 0)
-			return (-1);
-	}
-
-	for (i = 0; i < state->session_count; i++) {
-		s = ctx->sessions_by_id[i];
-		if (s == NULL)
-			continue;
-		RB_FOREACH_SAFE(wl, winlinks, &s->windows, wl1) {
-			if (wl->window != w)
-				continue;
-			session_restart_unlink(s, wl);
-			if (RB_EMPTY(&s->windows))
-				restart_apply_queue(ctx, RESTART_WORK_SESSION,
-				    i);
-		}
-	}
-
-	window_restart_destroy(&ctx->windows, &ctx->panes, w);
-	ctx->windows_by_id[index] = NULL;
-	return (0);
-}
-
-static int
-restart_apply_remove_session(struct restart_apply_context *ctx,
-    const struct restart_state *state, size_t index, char **cause)
-{
-	struct session	*s = ctx->sessions_by_id[index];
-	size_t		 i;
-
-	(void)cause;
-
-	if (s == NULL)
-		return (0);
-
-	/*
-	 * A group loses its whole membership with any member, because a
-	 * surviving group with one absent member is a state the live server
-	 * never produces.
-	 *
-	 * This does not fire for a valid graph and is kept for one that is
-	 * not. Members hold identical window sets, which capture enforces,
-	 * and a session is queued only on losing its last winlink, so every
-	 * member loses it in the same window-removal loop and is queued
-	 * there. By the time this runs, each is already marked removed and
-	 * the queue call is a no-op. Removing it changes no observable
-	 * outcome, which was measured rather than assumed.
-	 */
-	i = restart_apply_find_group_record(ctx, state, s);
-	if (i != SIZE_MAX)
-		restart_apply_queue(ctx, RESTART_WORK_GROUP, i);
-
-	session_restart_destroy(&ctx->sessions, &ctx->groups, s);
-	ctx->sessions_by_id[index] = NULL;
-	return (0);
-}
-
-static int
-restart_apply_remove_group(struct restart_apply_context *ctx,
-    const struct restart_state *state, size_t index, char **cause)
-{
-	struct session	*s;
-	size_t		 i;
-
-	for (i = 0; i < state->session_count; i++) {
-		s = ctx->sessions_by_id[i];
-		if (s == NULL ||
-		    restart_apply_find_group_record(ctx, state, s) != index)
-			continue;
-		if (restart_apply_queue(ctx, RESTART_WORK_SESSION, i) &&
-		    restart_apply_remove_session(ctx, state, i, cause) != 0)
-			return (-1);
-	}
-	return (0);
-}
-
-static int
-restart_apply_drain(struct restart_apply_context *ctx,
-    const struct restart_state *state, char **cause)
-{
-	struct restart_work	*item;
-
-	while (ctx->work_head < ctx->work_count) {
-		item = &ctx->work[ctx->work_head++];
-		switch (item->kind) {
-		case RESTART_WORK_PANE:
-			if (restart_apply_remove_pane(ctx, state, item->index,
-			    cause) != 0)
-				return (-1);
-			break;
-		case RESTART_WORK_WINDOW:
-			if (restart_apply_remove_window(ctx, state,
-			    item->index, cause) != 0)
-				return (-1);
-			break;
-		case RESTART_WORK_SESSION:
-			if (restart_apply_remove_session(ctx, state,
-			    item->index, cause) != 0)
-				return (-1);
-			break;
-		case RESTART_WORK_GROUP:
-			if (restart_apply_remove_group(ctx, state,
-			    item->index, cause) != 0)
-				return (-1);
-			break;
-		}
-	}
-	return (0);
-}
-
-/*
- * Step 14: finalize every lifecycle-7 pane before caches or terminals exist,
- * so no removed pane ever allocates a derived cache or a prepared terminal.
- */
-static int
-restart_apply_lifecycles_final(struct restart_apply_context *ctx,
-    const struct restart_state *state, char **cause)
-{
-	const struct restart_pane	*in;
-	struct window_pane		*wp;
-	size_t				 i;
-	int				 remain;
-
-	for (i = 0; i < state->pane_count; i++) {
-		in = &state->panes[i];
-		if (in->lifecycle != RESTART_LIFECYCLE_EXITED_UNKNOWN)
-			continue;
-		wp = ctx->panes_by_id[i];
-		if (wp == NULL)
-			continue;
-
-		/*
-		 * Only "off" removes. The other four retain because the exit
-		 * status is unknown, so success cannot be ruled out.
-		 */
-		remain = options_get_number(wp->options, "remain-on-exit");
-		if (remain != 0) {
-			restart_apply_retain_exited(wp);
-			continue;
-		}
-		if (restart_apply_queue(ctx, RESTART_WORK_PANE, i) &&
-		    restart_apply_remove_pane(ctx, state, i, cause) != 0)
-			return (-1);
-	}
-
-	if (restart_apply_drain(ctx, state, cause) != 0)
-		return (-1);
-
-	/*
-	 * No lifecycle 7 may be observable after this point: every one was
-	 * either retained as the lifecycle-4 state or removed. A survivor
-	 * here would reach terminal preparation as a state the live server
-	 * cannot represent.
-	 */
-	for (i = 0; i < state->pane_count; i++) {
-		if (state->panes[i].lifecycle !=
-		    RESTART_LIFECYCLE_EXITED_UNKNOWN)
-			continue;
-		wp = ctx->panes_by_id[i];
-		if (wp != NULL && !(wp->flags & PANE_STATUSDRAWN)) {
-			restart_set_cause(cause,
-			    "restart lifecycle 7 survived finalization");
-			return (-1);
-		}
-	}
-	return (0);
-}
-
-static size_t
-restart_apply_removed_count(const uint8_t *removed, size_t count)
-{
-	size_t	i, n = 0;
-
-	if (removed == NULL)
-		return (0);
-	for (i = 0; i < count; i++) {
-		if (removed[i])
-			n++;
-	}
-	return (n);
-}
-
-/*
- * Step 15, first stage: window scrollbar flags and position.
- *
- * Read from the candidate window's own option tree. Nothing here consults a
- * live root, which is the property the probe checks by poisoning the live
- * tables rather than by emptying them: an empty table and a correct candidate
- * table agree on any defaulted value, so emptiness cannot tell reading from
- * not reading.
- */
-static void
-restart_derive_window_scrollbars(struct restart_apply_context *ctx)
-{
-	struct window	*w;
+	struct window_pane	*wp;
 
 	RB_FOREACH(w, windows, &ctx->windows) {
 		w->sb = options_get_number(w->options, "pane-scrollbars");
 		w->sb_pos = options_get_number(w->options,
 		    "pane-scrollbars-position");
 	}
-}
-
-/*
- * Step 15, second stage: every surviving pane's scrollbar style.
- *
- * After the window stage, because the width this produces is what the final
- * geometry pass in step 16 subtracts from each pane.
- */
-static int
-restart_derive_pane_scrollbars(struct restart_apply_context *ctx, char **cause)
-{
-	struct window_pane	*wp;
-
 	RB_FOREACH(wp, window_pane_tree, &ctx->panes) {
 		if (style_restart_scrollbar(&wp->scrollbar_style, wp->options,
 		    wp, cause) != 0)
 			return (-1);
 	}
-	return (0);
-}
-
-/*
- * Step 15, third stage: both fill cells, from the final active pane.
- *
- * The live derivation is reused rather than reimplemented. It already sets
- * FORMAT_NOJOBS, reads the window's own option tree and takes its active
- * pane, and the cells it produces are inline members, so it retains no
- * allocation for the transaction to own. Whether it reaches a live root
- * anyway is not settled by reading it, so the probe poisons fill-character
- * and requires the candidate value to be unchanged.
- */
-static void
-restart_derive_fill_cells(struct restart_apply_context *ctx)
-{
-	struct window	*w;
-
 	RB_FOREACH(w, windows, &ctx->windows)
 		window_set_fill_cells(w);
-}
-
-/*
- * Step 15, fourth stage: every surviving pane's default palette.
- *
- * Last, and complete before terminal preparation, because preparation reads
- * the palette when it moves colour state and a pane whose defaults are not
- * yet derived would be prepared against an empty one.
- */
-static int
-restart_derive_palettes(struct restart_apply_context *ctx,
-    __unused char **cause)
-{
-	struct window_pane	*wp;
-
-	RB_FOREACH(wp, window_pane_tree, &ctx->panes) {
+	RB_FOREACH(wp, window_pane_tree, &ctx->panes)
 		colour_palette_from_option(&wp->palette, wp->options);
-	}
 	return (0);
 }
 
-static int
-restart_apply_derive(struct restart_apply_context *ctx, char **cause)
-{
-	restart_derive_window_scrollbars(ctx);
-	if (restart_derive_pane_scrollbars(ctx, cause) != 0)
-		return (-1);
-	restart_derive_fill_cells(ctx);
-	if (restart_derive_palettes(ctx, cause) != 0)
-		return (-1);
-	return (0);
-}
-
-/*
- * Step 16, first part: final offsets and dimensions.
- *
- * After derivation rather than before, because the widths this subtracts are
- * what step 15 produced. Running it earlier yields a pane sized against the
- * default scrollbar width, which still renders and is therefore wrong in a
- * way nothing downstream reports.
- */
-static void
-restart_apply_geometry(struct restart_apply_context *ctx)
-{
-	struct window	*w;
-
-	RB_FOREACH(w, windows, &ctx->windows) {
-		if (w->layout_root == NULL)
-			continue;
-		layout_fix_offsets(w);
-		layout_restart_fix_panes(w);
-	}
-}
-
-/*
- * Step 16, second part: prepare each surviving pane's terminal.
- *
- * Nothing is committed here. The prepared state stays detached, so the
- * process-global hyperlink and image lists are untouched until the no-fail
- * commit boundary, and rollback discards each prepared terminal through the
- * array this fills.
- *
- * Indexed by pane position rather than appended, so a removed pane leaves a
- * NULL rather than shifting its neighbours, which is what lets rollback walk
- * the array without knowing which panes survived.
- */
+/* Prepare detached terminals, then preflight their aggregate capacity. */
 static int
 restart_apply_prepare_terminals(struct restart_apply_context *ctx,
     const struct restart_state *state, char **cause)
 {
-	struct window_pane	*wp;
-	size_t			 i;
-	u_int			 final_sx, final_sy;
+	size_t	i;
 
 	for (i = 0; i < state->pane_count; i++) {
-		wp = ctx->panes_by_id[i];
-		if (wp == NULL)
-			continue;
-		if (state->panes[i].terminal == NULL) {
-			restart_set_cause(cause,
-			    "restart pane has no terminal state");
+		if (layout_restart_check_pane(ctx->panes_by_id[i],
+		    state->panes[i].terminal->screen.have_saved_grid, cause) != 0)
 			return (-1);
-		}
-		if (restart_terminal_prepare(state->panes[i].terminal, wp,
-		    &ctx->budget, &ctx->terminals[i], cause) != 0)
+		if (restart_terminal_prepare(state->panes[i].terminal,
+		    ctx->panes_by_id[i], &ctx->budget, &ctx->terminals[i],
+		    cause) != 0)
 			return (-1);
-
-		/*
-		 * Final geometry comes from the layout pass and the serialized
-		 * geometry is what the child still believes, so a pane whose
-		 * two disagree owes its child one resize.
-		 */
-		if (wp->sx == state->panes[i].sx &&
-		    wp->sy == state->panes[i].sy)
-			continue;
-		if (restart_terminal_resize_prepared(ctx->terminals[i],
-		    wp->sx, wp->sy, cause) != 0)
-			return (-1);
-
-		/*
-		 * Stage against the serialized dimensions rather than the
-		 * current ones. The pane already holds its final size, so the
-		 * old size the child needs told about is the serialized one,
-		 * and the helper reads the pane to fill it. Restoring it for
-		 * the call is what makes the record describe the child's
-		 * transition rather than an internal one.
-		 */
-		final_sx = wp->sx;
-		final_sy = wp->sy;
-		wp->sx = state->panes[i].sx;
-		wp->sy = state->panes[i].sy;
-		if (window_pane_restart_stage_resize(wp, final_sx, final_sy,
-		    cause) != 0) {
-			wp->sx = final_sx;
-			wp->sy = final_sy;
-			return (-1);
-		}
 	}
-	return (0);
+	return (restart_terminal_preflight_batch(ctx->terminals,
+	    state->pane_count, cause));
 }
 
-/*
- * Step 17: one aggregate capacity preflight over the complete surviving
- * batch, then the second reference pass.
- *
- * One call, never one per pane. The preflight accumulates across the batch
- * before a single check, so a loop would pass every element individually and
- * still exceed the total, and during apply the global counts start at zero so
- * each element clears the limit trivially. The count passed is asserted equal
- * to the survivor count held independently, which is a thing a loop cannot
- * satisfy.
- */
-static int
-restart_apply_preflight(struct restart_apply_context *ctx,
-    const struct restart_state *state, char **cause)
-{
-	size_t	i, n = 0, survivors = 0;
-
-	for (i = 0; i < state->pane_count; i++) {
-		if (ctx->panes_by_id[i] != NULL)
-			survivors++;
-		if (ctx->terminals[i] != NULL)
-			ctx->survivors[n++] = ctx->terminals[i];
-	}
-	if (n != survivors) {
-		restart_set_cause(cause,
-		    "restart prepared terminals do not cover the survivors");
-		return (-1);
-	}
-	return (restart_terminal_preflight_batch(ctx->survivors, n, cause));
-}
-
-/*
- * Step 18: cross the commit boundary and publish.
- *
- * Nothing here may fail. Every fallible action has already run, every
- * allocation the graph needs is charged and held, and each call below either
- * returns void or cannot report an error. A fallible call added here would
- * leave a graph half installed with no way back, because the candidate roots
- * are emptied as ownership moves and there is nothing left to unwind to.
- *
- * Panes commit in ascending id order, which is the order their terminals were
- * prepared and the order the eviction lists will hold them in.
- */
-/*
- * Hand each restored pane's staged resize to its child and arm its event.
- * Runs over the live tree rather than the context, because publication has
- * already moved the panes onto it and released the context's scratch index.
- */
-static int
-restart_apply_deliver(char **cause)
-{
-	struct window_pane	*wp;
-	char			*one;
-	int			 failed = 0;
-
-	RB_FOREACH(wp, window_pane_tree, &all_window_panes) {
-		one = NULL;
-		if (window_pane_restart_enable_event(wp, &one) == 0)
-			continue;
-		if (!failed) {
-			failed = 1;
-			restart_set_cause(cause, "%s", one);
-		}
-		free(one);
-	}
-	return (failed ? -1 : 0);
-}
-
+/* Commit terminals and publish the candidate after all fallible work. */
 static void
 restart_apply_publish(struct restart_apply_context *ctx,
     const struct restart_state *state)
@@ -8746,8 +8112,6 @@ restart_apply_publish(struct restart_apply_context *ctx,
 
 	for (i = 0; i < state->pane_count; i++) {
 		wp = ctx->panes_by_id[i];
-		if (wp == NULL || ctx->terminals[i] == NULL)
-			continue;
 		restart_terminal_commit(ctx->terminals[i], wp);
 		ctx->terminals[i] = NULL;
 	}
@@ -8778,11 +8142,13 @@ restart_apply_publish(struct restart_apply_context *ctx,
 	ctx->global_s_options = NULL;
 	ctx->global_w_options = NULL;
 	ctx->global_environ = NULL;
+	restart_state_publish_option_hooks(state);
 
 	utf8_restart_commit_width_cache(ctx->utf8_cache);
 	ctx->utf8_cache = NULL;
 
 	restart_buffers_publish(state);
+	key_bindings_restart_publish(state->key_tables);
 
 	next_session_id = ctx->next_session_id;
 	window_set_counters(ctx->next_window_id, ctx->next_pane_id,
@@ -8792,7 +8158,6 @@ restart_apply_publish(struct restart_apply_context *ctx,
 	start_time = ctx->start_time;
 
 	restart_apply_release_scratch(ctx);
-	ctx->published = 1;
 }
 
 static int
@@ -8922,21 +8287,8 @@ restart_apply_check_references(struct restart_apply_context *ctx,
 		}
 	}
 
-	/*
-	 * Lifecycle-7 finalization removes objects, so the candidate is the
-	 * decoded set minus what the cascade took. Comparing against the
-	 * decoded counts alone would reject every graph containing an exited
-	 * pane with remain-on-exit off.
-	 */
-	if (nsessions != state->session_count -
-	    restart_apply_removed_count(ctx->removed_sessions,
-	    state->session_count) ||
-	    nwindows != state->window_count -
-	    restart_apply_removed_count(ctx->removed_windows,
-	    state->window_count) ||
-	    npanes != state->pane_count -
-	    restart_apply_removed_count(ctx->removed_panes,
-	    state->pane_count)) {
+	if (nsessions != state->session_count || nwindows != state->window_count ||
+	    npanes != state->pane_count) {
 		restart_set_cause(cause,
 		    "restart candidate root counts do not match the decoded "
 		    "state");
@@ -8953,7 +8305,7 @@ restart_state_apply(const struct restart_state *state,
 
 	if (cause != NULL)
 		*cause = NULL;
-	if (state == NULL) {
+	if (state == NULL || state->key_tables == NULL) {
 		restart_set_cause(cause, "restart apply needs decoded state");
 		return (-1);
 	}
@@ -8995,39 +8347,15 @@ restart_state_apply(const struct restart_state *state,
 		goto fail;
 	if (restart_apply_descriptors(&ctx, state, lookup, arg, cause) != 0)
 		goto fail;
-	/*
-	 * First reference pass, over the fully built graph before any cascade
-	 * removes from it. Running it only after finalization would let a
-	 * defect in construction be reported as a defect in the cascade, and
-	 * would let a cascade that happened to restore the equations hide one
-	 * that construction had already broken.
-	 */
 	if (restart_apply_check_references(&ctx, state, cause) != 0)
-		goto fail;
-	if (restart_apply_lifecycles_final(&ctx, state, cause) != 0)
 		goto fail;
 	if (restart_apply_derive(&ctx, cause) != 0)
 		goto fail;
-	restart_apply_geometry(&ctx);
 	if (restart_apply_prepare_terminals(&ctx, state, cause) != 0)
-		goto fail;
-	if (restart_apply_preflight(&ctx, state, cause) != 0)
-		goto fail;
-	if (restart_apply_check_references(&ctx, state, cause) != 0)
 		goto fail;
 
 	restart_apply_publish(&ctx, state);
-
-	/*
-	 * Delivery runs after publication because it touches the children,
-	 * which is the one thing that cannot be undone. There is no rollback
-	 * past this point, so a pane that will not take its resize is
-	 * reported rather than retried, and the loop continues: aborting on
-	 * the first would leave every later pane holding a staged resize its
-	 * child never hears about, which is worse than the failure being
-	 * reported.
-	 */
-	return (restart_apply_deliver(cause));
+	return (0);
 
 fail:
 	restart_apply_rollback(&ctx);

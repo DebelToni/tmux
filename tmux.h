@@ -68,7 +68,6 @@ struct options;
 struct options_array_item;
 struct options_entry;
 struct prompt;
-struct restart_activation;
 struct window_pane_prompt;
 struct redraw_scene;
 struct redraw_span;
@@ -2647,7 +2646,6 @@ extern struct options	*global_w_options;
 extern struct environ	*global_environ;
 extern struct timeval	 start_time;
 extern const char	*socket_path;
-extern const char	*tmux_path;
 extern const char	*shell_command;
 extern int		 ptm_fd;
 extern const char	*shell_command;
@@ -2679,8 +2677,7 @@ void	proc_toggle_log(struct tmuxproc *);
 pid_t	proc_fork_and_daemon(int *);
 uid_t	proc_get_peer_uid(struct tmuxpeer *);
 gid_t	proc_get_peer_gid(struct tmuxpeer *);
-int	proc_peer_read_enabled(const struct tmuxpeer *);
-void	proc_set_peer_read(struct tmuxpeer *, int);
+int	proc_peer_fd(struct tmuxpeer *);
 
 /* cfg.c */
 extern int cfg_finished;
@@ -2804,6 +2801,7 @@ void	 event_payload_set_target(struct event_payload *,
 	     struct cmd_find_state *);
 int	 event_payload_get_target(struct event_payload *,
 	     struct cmd_find_state *);
+void	 event_payload_set_args(struct event_payload *, struct args *);
 void printflike(3, 4) event_payload_set_string(struct event_payload *,
 	     const char *, const char *, ...);
 void	 event_payload_set_time(struct event_payload *, const char *, time_t);
@@ -2967,6 +2965,7 @@ int		 job_get_status(struct job *);
 void		*job_get_data(struct job *);
 struct bufferevent *job_get_event(struct job *);
 void		 job_kill_all(void);
+int		 job_list_empty(void);
 int		 job_still_running(void);
 void		 job_print_summary(struct cmdq_item *, int);
 
@@ -3289,6 +3288,7 @@ struct cmdq_item *cmdq_append(struct client *, struct cmdq_item *);
 void printflike(4, 5) cmdq_insert_hook(struct session *, struct cmdq_item *,
 		     struct cmd_find_state *, const char *, ...);
 void		 cmdq_continue(struct cmdq_item *);
+int		 cmdq_restart_ready(struct cmdq_item *);
 u_int		 cmdq_next(struct client *);
 struct cmdq_item *cmdq_running(struct client *);
 void		 cmdq_add_flags(struct cmdq_item *, int);
@@ -3299,6 +3299,7 @@ void printflike(2, 3) cmdq_error(struct cmdq_item *, const char *, ...);
 
 /* cmd-wait-for.c */
 void	cmd_wait_for_client_lost(struct client *);
+int	cmd_wait_for_empty(void);
 void	cmd_wait_for_flush(void);
 
 /* client.c */
@@ -3386,25 +3387,14 @@ void	 server_update_socket(void);
 void	 server_add_accept(int);
 void printflike(1, 2) server_add_message(const char *, ...);
 int	 server_create_socket(uint64_t, char **);
-void	 server_remove_accept(void);
-
-/* restart-exec.c */
-int	 restart_exec_activated(void);
-int	 restart_exec_checking(void);
-int	 restart_exec_check(void);
-int	 restart_exec_create_socket(uint64_t, struct restart_activation **,
-	     char **);
-void	 restart_exec_activation_free(struct restart_activation *);
-int	 restart_exec_finish(void);
+int	 server_listener(void);
 
 /* server-restart.c */
-int	 server_restart_restore(struct restart_activation *, uint64_t,
-	     char **);
-int	 server_restart_start(char **);
-void	 server_restart_resume(void);
-int	 server_restart_is_quiesced(void);
-int	 server_restart_is_committed(void);
-int	 server_restart_exit_status(void);
+int	 server_restart_parse(int, char **);
+int	 server_restart_listener(void);
+void	 server_restart_restore(int);
+void	 server_restart_ready(void);
+int	 server_restart_start(struct cmdq_item *, const char *, int, char **);
 
 /* server-client.c */
 u_int	 server_client_how_many(void);
@@ -3432,7 +3422,6 @@ void	 server_client_suspend(struct client *);
 void	 server_client_detach(struct client *, enum msgtype);
 void	 server_client_exec(struct client *, const char *);
 void	 server_client_loop(void);
-void	 server_client_exit_loop(void);
 const char *server_client_get_cwd(struct client *, struct session *);
 void	 server_client_set_flags(struct client *, const char *);
 const char *server_client_get_flags(struct client *);
@@ -3783,7 +3772,6 @@ void	 screen_push_title(struct screen *);
 void	 screen_pop_title(struct screen *);
 void	 screen_add_title(struct screen *, const char *);
 const char *screen_title_at(const struct screen *, u_int);
-void	 screen_restart_resize(struct screen *, u_int, u_int, int);
 void	 screen_set_progress_bar(struct screen *, enum progress_bar_state, int);
 void	 screen_resize(struct screen *, u_int, u_int, int);
 void	 screen_resize_cursor(struct screen *, u_int, u_int, int, int, int);
@@ -3837,20 +3825,14 @@ int		 window_pane_restart_create(struct window_pane_tree *,
 		     struct options *, struct window_pane **, char **);
 int		 window_pane_restart_set_event(struct window_pane *, int,
 		     char **);
-int		 window_pane_restart_stage_resize(struct window_pane *,
-		     u_int, u_int, char **);
 int		 window_pane_restart_enable_event(struct window_pane *,
 		     char **);
 void		 window_pane_restart_release(struct window_pane_tree *,
-		     struct window_pane *);
-void		 window_pane_restart_remove(struct window_pane_tree *,
 		     struct window_pane *);
 void		 window_restart_destroy(struct windows *,
 		     struct window_pane_tree *, struct window *);
 void		 window_pane_set_event(struct window_pane *);
 void		 window_pane_wait_finish(struct window_pane *);
-void		 window_pane_wait_cancel(struct window_pane *);
-void		 window_pane_close_pipe(struct window_pane *);
 struct window_pane *window_get_active_at(struct window *, u_int, u_int);
 struct window_pane *window_find_string(struct window *, const char *);
 int		 window_has_floating_panes(struct window *);
@@ -4005,9 +3987,7 @@ int		 layout_add_horizontal_border(struct layout_cell *,
 void		 layout_fix_offsets(struct window *);
 void		 layout_fix_panes(struct window *, struct window_pane *);
 void		 layout_restart_free_cell(struct layout_cell *);
-void		 layout_restart_fix_panes(struct window *);
-void		 layout_restart_remove_pane(struct window *,
-		     struct window_pane *);
+int		 layout_restart_check_pane(struct window_pane *, int, char **);
 void		 layout_resize_adjust(struct window *, struct layout_cell *,
 		     enum layout_type, int);
 void		 layout_resize_set_size(struct window *, struct layout_cell *,
@@ -4251,7 +4231,6 @@ void		 session_group_restart_add(struct session_group *,
 		     struct session *);
 int		 winlink_restart_create(struct session *, struct window *,
 		     int, int, struct winlink **, char **);
-struct window	*session_restart_unlink(struct session *, struct winlink *);
 void		 session_restart_destroy(struct sessions *,
 		     struct session_groups *, struct session *);
 u_int		 session_group_count(struct session_group *);
@@ -4386,7 +4365,6 @@ struct spawn_editor_state *spawn_editor(struct client *, const char *, size_t,
 		     spawn_finish_edit_cb, void *);
 void		 spawn_cancel_editor(struct spawn_editor_state *);
 pid_t		 spawn_get_editor_pid(struct spawn_editor_state *);
-void		 spawn_editor_discard(struct window_pane *);
 void		 spawn_editor_finish(struct window_pane *);
 
 /* regsub.c */
@@ -4425,6 +4403,7 @@ struct screen	*sixel_to_screen(struct sixel_image *);
 /* server-acl.c */
 #define SERVER_ACL_READONLY 0x1
 #define SERVER_ACL_IS_GROUP 0x2
+int			 server_acl_default(void);
 void			 server_acl_init(void);
 int			 server_acl_find(id_t, int);
 void 			 server_acl_display(struct cmdq_item *);
