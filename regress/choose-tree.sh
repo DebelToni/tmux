@@ -306,7 +306,8 @@ done
 $TMUX choose-tree -t aaa:0 -F 'G5' -O index || exit 1
 wait_count ': G5' 7
 $TMUX2 send-keys -t out:0 F1 || fail "send-keys F1 failed"
-wait_for 'Swap current and previous window'
+wait_for 'Move session or window up (index)'
+wait_for 'Move session or window down (index)'
 # The first key closes help; the second exits the tree.
 $TMUX send-keys -t aaa:0 q q || fail "send-keys help exit failed"
 wait_mode aaa:0 0
