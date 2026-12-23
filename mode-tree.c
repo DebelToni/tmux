@@ -444,7 +444,10 @@ mode_tree_swap(struct mode_tree_data *mtd, int direction)
 
 	if (mtd->swapcb(mtd->line_list[mtd->current].item->itemdata,
 	    mtd->line_list[swap_with].item->itemdata, &mtd->sort_crit)) {
-		mtd->current = swap_with;
+		/* Session tags follow the session; window tags belong to the
+		 * winlink slot, so follow the destination only for windows. */
+		if (current_depth != 0)
+			mtd->current = swap_with;
 		mode_tree_build(mtd);
 	}
 }

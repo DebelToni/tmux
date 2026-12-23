@@ -107,7 +107,8 @@ enum restart_session_record {
 	RESTART_SESSION_WINLINKS,
 	RESTART_SESSION_OPTIONS,
 	RESTART_SESSION_ENVIRONMENT,
-	RESTART_SESSION_TERMIOS_CC
+	RESTART_SESSION_TERMIOS_CC,
+	RESTART_SESSION_INDEX
 };
 
 enum restart_session_times_record {
@@ -308,6 +309,7 @@ struct restart_winlink {
 
 struct restart_session {
 	uint32_t	 id;
+	uint32_t	 idx;
 	char		*name;
 	char		*cwd;
 	struct restart_timeval creation_time;

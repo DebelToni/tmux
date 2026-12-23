@@ -1657,6 +1657,7 @@ RB_HEAD(session_groups, session_group);
 
 struct session {
 	u_int		 id;
+	u_int		 idx; /* Mutable sort slot, never a target ID. */
 
 	char		*name;
 	const char	*cwd;
@@ -4196,6 +4197,7 @@ int		 session_alive(struct session *);
 struct session	*session_find(const char *);
 struct session	*session_find_by_id_str(const char *);
 struct session	*session_find_by_id(u_int);
+void		 session_swap_index(struct session *, struct session *);
 struct session	*session_create(const char *, const char *, const char *,
 		     struct environ *, struct options *, struct termios *);
 void		 session_destroy(struct session *, int,	 const char *);

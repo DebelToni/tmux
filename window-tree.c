@@ -1008,6 +1008,16 @@ window_tree_swap(void *cur_itemdata, void *other_itemdata,
 
 	if (cur->type != other->type)
 		return (0);
+	if (cur->type == WINDOW_TREE_SESSION) {
+		if (sort_crit->order != SORT_INDEX)
+			return (0);
+		cur_session = session_find_by_id(cur->session);
+		other_session = session_find_by_id(other->session);
+		if (cur_session == NULL || other_session == NULL)
+			return (0);
+		session_swap_index(cur_session, other_session);
+		return (1);
+	}
 	if (cur->type != WINDOW_TREE_WINDOW)
 		return (0);
 
@@ -1062,9 +1072,9 @@ static const char* window_tree_help_lines[] = {
 	"#[fg=themelightgrey]"
 	"      Enter #[#{E:tree-mode-border-style},acs]x#[default] Choose selected item",
 	"#[fg=themelightgrey]"
-	"       S-Up #[#{E:tree-mode-border-style},acs]x#[default] Swap current and previous window",
+	"    S-Up, K #[#{E:tree-mode-border-style},acs]x#[default] Move session or window up (index)",
 	"#[fg=themelightgrey]"
-	"     S-Down #[#{E:tree-mode-border-style},acs]x#[default] Swap current and next window",
+	"  S-Down, J #[#{E:tree-mode-border-style},acs]x#[default] Move session or window down (index)",
 	"#[fg=themelightgrey]"
 	"          x #[#{E:tree-mode-border-style},acs]x#[default] Kill selected item",
 	"#[fg=themelightgrey]"

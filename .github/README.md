@@ -3,6 +3,10 @@
 Personal fork based on the upstream **3.8a** release. `main` contains the fork;
 `master` is an upstream snapshot. It needs no custom configuration.
 
+* In `choose-tree -s -O index`, move a session with **K / J** or **Shift+Up / Shift+Down**.
+  The cursor follows the session. Its windows, IDs and running programs stay put.
+  `swap-session -s work -t personal` exchanges any two positions, `list-sessions -O index`
+  shows the order, and `swap-session -R` resets it. Other sort modes are independent.
 * Expanding a session in `choose-tree` scrolls to show its windows when they
   would be clipped, keeping the session selected and retaining the preview.
 * On Linux, `restart-server` can replace the server executable while pane

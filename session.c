@@ -106,6 +106,16 @@ session_find_by_id(u_int id)
 	return (NULL);
 }
 
+/* Swap only display slots. Session targets and the name tree never move. */
+void
+session_swap_index(struct session *a, struct session *b)
+{
+	u_int	idx = a->idx;
+
+	a->idx = b->idx;
+	b->idx = idx;
+}
+
 /* Create a new session. */
 struct session *
 session_create(const char *prefix, const char *name, const char *cwd,
@@ -145,6 +155,7 @@ session_create(const char *prefix, const char *name, const char *cwd,
 				xasprintf(&s->name, "%u", s->id);
 		} while (RB_FIND(sessions, &sessions, s) != NULL);
 	}
+	s->idx = s->id;
 	RB_INSERT(sessions, &sessions, s);
 
 	log_debug("new session %s $%u", s->name, s->id);

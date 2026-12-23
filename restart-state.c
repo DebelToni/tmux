@@ -2200,6 +2200,12 @@ restart_session_write(struct restart_writer *rw,
 	    restart_environment_write(rw, &entry, RESTART_SESSION_ENVIRONMENT,
 	    &session->environment, cause) != 0)
 		return (-1);
+	/* Old images can still accept an unmodified order. Never let a
+	 * downgrade silently discard a user's manual arrangement. */
+	if (session->idx != session->id &&
+	    restart_write_u32(rw, &entry, RESTART_SESSION_INDEX, session->idx,
+	    cause) != 0)
+		return (-1);
 	if (session->have_termios &&
 	    restart_termios_write(rw, &entry, RESTART_SESSION_TERMIOS_CC,
 	    &session->termios_cc, cause) != 0)
@@ -3314,7 +3320,7 @@ restart_sessions_read(struct restart_record *record,
 		seen = 0;
 		while ((inner = restart_reader_next(&sr, &field, cause)) == 1) {
 			if (field.type < RESTART_SESSION_ID ||
-			    field.type > RESTART_SESSION_TERMIOS_CC) {
+			    field.type > RESTART_SESSION_INDEX) {
 				if (restart_state_unknown(&field, "session",
 				    cause) != 0)
 					return (-1);
@@ -3373,6 +3379,11 @@ restart_sessions_read(struct restart_record *record,
 				    &session->environment, budget, cause) != 0)
 					return (-1);
 				break;
+			case RESTART_SESSION_INDEX:
+				if (restart_read_u32(&field, &session->idx,
+				    cause) != 0)
+					return (-1);
+				break;
 			case RESTART_SESSION_TERMIOS_CC:
 				if (restart_termios_read(&field,
 				    &session->termios_cc, budget, cause) != 0)
@@ -3386,6 +3397,8 @@ restart_sessions_read(struct restart_record *record,
 			return (-1);
 		if ((seen & 0x03feU) != 0x03feU)
 			goto invalid;
+		if (!(seen & (1U << RESTART_SESSION_INDEX)))
+			session->idx = session->id;
 		if (session->winlink_count == 0)
 			goto invalid;
 		if (session->have_termios &&
@@ -4345,6 +4358,7 @@ restart_state_check_unique(const struct restart_state *state,
     struct restart_budget *budget, char **cause)
 {
 	const char	**names;
+	uint32_t	 *indices;
 	size_t		  i;
 
 	for (i = 0; i + 1 < state->session_count; i++) {
@@ -4401,6 +4415,23 @@ restart_state_check_unique(const struct restart_state *state,
 			}
 		}
 		free(names);
+		indices = restart_grow(budget, NULL, 0, state->session_count,
+		    sizeof *indices, cause);
+		if (indices == NULL)
+			return (-1);
+		for (i = 0; i < state->session_count; i++)
+			indices[i] = state->sessions[i].idx;
+		qsort(indices, state->session_count, sizeof *indices,
+		    restart_u32_sort_compare);
+		for (i = 1; i < state->session_count; i++) {
+			if (indices[i - 1] == indices[i]) {
+				free(indices);
+				restart_set_cause(cause,
+				    "duplicate restart session index");
+				return (-1);
+			}
+		}
+		free(indices);
 	}
 	return (0);
 }
@@ -4608,9 +4639,10 @@ restart_state_validate_counters(const struct restart_state *state, char **cause)
 	size_t	i;
 
 	for (i = 0; i < state->session_count; i++) {
-		if (state->sessions[i].id >= state->next_session_id) {
+		if (state->sessions[i].id >= state->next_session_id ||
+		    state->sessions[i].idx >= state->next_session_id) {
 			restart_set_cause(cause,
-			    "restart session ID is not below its counter");
+			    "restart session ID or index is not below its counter");
 			return (-1);
 		}
 	}
@@ -5915,6 +5947,7 @@ restart_session_capture(struct session *ss, struct restart_session *session,
 	u_int		 flags;
 
 	session->id = ss->id;
+	session->idx = ss->idx;
 	if (restart_state_capture_string(ss->name, &session->name, budget,
 	    "session name", cause) != 0 ||
 	    restart_state_capture_string(ss->cwd, &session->cwd, budget,
@@ -7607,6 +7640,7 @@ restart_apply_sessions(struct restart_apply_context *ctx,
 			options_free(oo);
 			return (-1);
 		}
+		sn->idx = in->idx;
 		ctx->sessions_by_id[i] = sn;
 
 		restart_apply_timeval(&sn->creation_time, &in->creation_time);
